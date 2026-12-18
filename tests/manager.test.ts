@@ -203,7 +203,10 @@ test("caller definition policy controls discovery and every relative, absolute a
   const definitions = new Map<string, AgentType>([
     ["coordinator", { ...workerType, name: "coordinator", allowedAgents: ["tasker"] }],
     ["tasker", { ...workerType, name: "tasker", allowedAgents: [] }],
-    ["reviewer", { ...workerType, name: "reviewer", allowedAgents: undefined }],
+    [
+      "reviewer",
+      { ...workerType, name: "reviewer", allowedAgents: undefined, models: ["test/reviewer"] },
+    ],
   ]);
   const { manager } = fixture({
     maxLevels: 3,
@@ -247,7 +250,8 @@ test("caller definition policy controls discovery and every relative, absolute a
     manager.scope("/root/coordinator").spawn({
       path: "review",
       type: "reviewer",
-      task: "not allowed",
+      task: "not allowed even with a valid model choice",
+      model: "test/reviewer",
       wait: false,
     }),
     /coordinator is not allowed to spawn child type reviewer/,

@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { HistoryCapsule, HistoryObservation } from "./orch/history.ts";
-import type { ThreadLimitPolicy } from "./prefs/settings.ts";
+import type { ModelSelectionMode, ThreadLimitPolicy } from "./prefs/settings.ts";
 
 export interface ThreadEviction {
   policy: ThreadLimitPolicy;
@@ -51,6 +51,10 @@ export interface AgentType {
   baseSource?: "bundled" | "user" | "project";
   /** File path of the base definition under the customization, if any. */
   baseFilePath?: string;
+}
+/** Frozen definition of a particular thread, not a user-configurable field. */
+export interface RetainedAgentType extends AgentType {
+  explicitModel?: true;
 }
 type ThreadState = "starting" | "running" | "paused" | "completed" | "failed" | "stopped";
 export interface ChildDiagnostic {
@@ -179,7 +183,7 @@ export interface DriverOptions {
   path: string;
   /** Whether the configured depth limit permits another level of children. */
   canSpawnChildren?: boolean;
-  type: AgentType;
+  type: RetainedAgentType;
   inherited: AgentMessage[];
   inheritedContextEntries?: InheritedContextEntry[];
   tools: ToolDefinition[];
@@ -219,12 +223,21 @@ export interface SavedThreadView {
 }
 export interface SavedThread {
   view: SavedThreadView;
-  definition: AgentType;
+  definition: RetainedAgentType;
   /** Reserved threads may not have a transcript yet; preserve their initial context. */
   inherited?: AgentMessage[];
   inheritedContextEntries?: InheritedContextEntry[];
   /** Inheritance policy frozen for a reservation awaiting its parent snapshot. */
   compactHistory?: boolean;
+}
+export interface SpawnOptions {
+  path: string;
+  type: string;
+  task: string;
+  /** `provider/model-id[:thinking]` from the type's configured preferences. */
+  model?: string;
+  wait?: boolean;
+  timeoutMs?: number;
 }
 export interface ThreadService {
   list(): ThreadView[];
@@ -233,10 +246,7 @@ export interface ThreadService {
   transcript(path: string): Promise<string>;
   /** Optional for portable adapters; the runtime manager always implements this. */
   observeTranscript?(path: string, listener: TranscriptListener): Promise<TranscriptObservation>;
-  spawn(
-    args: { path: string; type: string; task: string; wait?: boolean; timeoutMs?: number },
-    signal?: AbortSignal,
-  ): Promise<ThreadView>;
+  spawn(args: SpawnOptions, signal?: AbortSignal): Promise<ThreadView>;
   /** message and/or timeoutMs (30s–5min). timeoutMs alone only re-arms a running child's report-only timeout. */
   steer(path: string, message?: string, timeoutMs?: number): Promise<ThreadView>;
   wait(path: string, timeoutMs?: number, signal?: AbortSignal): Promise<ThreadView>;
@@ -280,6 +290,7 @@ export interface ManagerOptions {
   forkHistorySummaries?: boolean;
   housekeepingEnabled?: boolean;
   getType(name: string): AgentType;
+  getModelSelection?(): ModelSelectionMode;
   toolsFor(path: string): ToolDefinition[];
   onEvent?(event: ThreadEvent): void;
   /** Called after each live activity of an active agent. Failures are ignored. */

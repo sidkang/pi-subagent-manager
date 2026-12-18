@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  chooseModel,
   getModelPreferences,
   selectPreferredModel,
   ModelPreferenceError,
@@ -88,7 +89,39 @@ test("selectPreferredModel errors name the agent, preferences and available mode
   );
 });
 
-test("agent_types exposes only names, descriptions and resolved settings in compact text", async () => {
+test("chooseModel keeps exact colon IDs, parses thinking suffixes, and leaves the type unchanged", () => {
+  const type: AgentType = {
+    name: "worker",
+    description: "Worker",
+    systemPrompt: "Work",
+    models: ["p/first", "p/first:high", "cursor/x@1m:fast"],
+    thinkingLevel: "low",
+  };
+  const before = structuredClone(type);
+  assert.deepEqual(chooseModel(type, "p/first:high"), {
+    ...type,
+    models: ["p/first:high"],
+    explicitModel: true,
+  });
+  assert.deepEqual(chooseModel(type, "cursor/x@1m:fast:max"), {
+    ...type,
+    models: ["cursor/x@1m:fast"],
+    explicitModel: true,
+    thinkingLevel: "max",
+  });
+  assert.throws(() => chooseModel(type, "p/other:high"), /allows models/);
+  const { models: _models, ...base } = type;
+  assert.throws(() => chooseModel(base, "p/first"), /no models list/);
+  assert.deepEqual(chooseModel({ ...base, model: "p/legacy" }, "p/legacy:medium"), {
+    ...base,
+    models: ["p/legacy"],
+    explicitModel: true,
+    thinkingLevel: "medium",
+  });
+  assert.deepEqual(type, before);
+});
+
+test("agent_types exposes names, descriptions and model choices, not UI metadata", async () => {
   const definition = (fields: Partial<AgentType>): AgentType => ({
     name: "worker",
     description: "Worker",
@@ -120,7 +153,13 @@ test("agent_types exposes only names, descriptions and resolved settings in comp
   const before = structuredClone(types);
   const output = await tool.execute("list-types", {}, undefined, undefined, {} as never);
   assert.deepEqual(output.details, [
-    { name: "worker", description: "Worker", model: "p/second", thinkingLevel: "high" },
+    {
+      name: "worker",
+      description: "Worker",
+      model: "p/second",
+      thinkingLevel: "high",
+      models: ["p/second", "p/first"],
+    },
     { name: "legacy", description: "Worker", model: "p/legacy", thinkingLevel: "low" },
     { name: "suggested", description: "Worker", model: "p/inherited", thinkingLevel: "low" },
   ]);
@@ -128,7 +167,7 @@ test("agent_types exposes only names, descriptions and resolved settings in comp
     {
       type: "text",
       text: [
-        "worker (p/second, thinking: high): Worker",
+        "worker (p/second, thinking: high; models: p/second, p/first): Worker",
         "legacy (p/legacy, thinking: low): Worker",
         "suggested (p/inherited, thinking: low): Worker",
       ].join("\n"),

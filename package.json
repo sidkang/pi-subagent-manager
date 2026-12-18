@@ -36,13 +36,14 @@
   "files": [
     "dist/**/*.js",
     "dist/index.d.ts",
+    "src/**/*.ts",
     "agents",
     "README.md",
     "CHANGELOG.txt"
   ],
   "pi": {
     "extensions": [
-      "./dist/index.js"
+      "./src/index.ts"
     ],
     "image": "https://raw.githubusercontent.com/championswimmer/pi-subagent-manager/main/assets/banner.png",
     "changelogPath": "./CHANGELOG.txt"

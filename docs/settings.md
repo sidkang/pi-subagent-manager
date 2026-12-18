@@ -214,9 +214,10 @@ Which model an agent gets when its session starts.
 - Types with no `models` inherit the parent's model in both Pick First modes.
 - Your list's order decides, not the scoped list's order.
 - No match → spawn fails clearly. An empty `/scoped-models` means unrestricted: all available models are eligible.
-- `use-current` always uses the **main** session's model, even for nested or reopened agents. Thinking levels stay per-agent.
+- `use-current` uses the **main** session's model, even for nested or reopened agents. It refuses to start or resume a thread with an explicit `agent_spawn` model choice instead of silently switching it. Thinking levels stay per-agent.
+- In either Pick First mode, an [explicit `agent_spawn` choice](tools-and-ui.md#model-facing-tools) pins one configured model with no failover, including when the thread resumes.
 - `modelSuggestions` never affects this.
-- Switching modes doesn't change already-open sessions.
+- Switching modes doesn't change the model of already-open sessions. An explicit choice cannot run another turn under **Use Current**.
 - Legacy `scopedModelFiltering: true` → `pick-first-scoped`; `false` → `pick-first-available`.
 
 ### Labs: Model Failure Fallthrough

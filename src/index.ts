@@ -592,6 +592,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
       path,
       () => requireManager().allowedTypes(path, store.list()),
       (type) => driverFactory.resolveAgentSettings(type, path),
+      () => limits.modelSelection,
     );
   const rootTools = toolsFor("/root");
   let toolsEnabled: boolean | undefined;
@@ -754,6 +755,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
     driverFactory = makeDriverFactory();
     const instance = new ThreadManager({
       ...limits,
+      getModelSelection: () => limits.modelSelection,
       createDriver: driverFactory,
       rootSnapshot: () => buildSessionContext(requireContext().sessionManager.getBranch()).messages,
       rootContextEntries: () =>

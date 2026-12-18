@@ -10,8 +10,8 @@ The allow/block tool picker lists session tools flat, except MCP tools named `mc
 
 | Tool           | Purpose                                              |
 | -------------- | ---------------------------------------------------- |
-| `agent_types`  | Names, descriptions, resolved models and thinking    |
-| `agent_spawn`  | Start `{path, type, task, wait?, timeoutMs?}`. Waits by default. |
+| `agent_types`  | Names, descriptions, resolved models, thinking and model choices    |
+| `agent_spawn`  | Start `{path, type, task, model?, wait?, timeoutMs?}`. Waits by default. |
 | `agent_wait`   | Wait for settlement; optional `timeoutMs`            |
 | `agent_steer`  | Send `{path, message?, timeoutMs?}`; queues/resumes and/or re-arms timeout|
 | `agent_status` | Inspect one path or list visible threads             |
@@ -22,8 +22,16 @@ The allow/block tool picker lists session tools flat, except MCP tools named `mc
 
 `agent_types` returns one compact line per type, with the model and effective thinking level
 that a new child of the caller would use under current settings. Unresolvable types are
-marked unavailable with a reason. Preference lists, advisory model suggestions and UI metadata
-are omitted. Spawning under another parent path can change inherited settings.
+marked unavailable with a reason. In the Pick First modes, a type with several configured
+model preferences also lists them. Advisory model suggestions and UI metadata are omitted.
+Spawning under another parent path can change inherited settings.
+
+`agent_spawn` can explicitly choose a configured model using `provider/model-id[:thinking]`,
+for example `claude/opus-5.5:xhigh`. An exact configured ID takes precedence over suffix parsing.
+The model must be available, and **Pick First (scoped)** also requires it to be in the current
+model scope. **Use Current** refuses explicit choices. The chosen model and thinking override
+are retained when the thread resumes. Explicit choices never fall back to another model;
+omit `model` for automatic selection and failover.
 
 ```json
 {

@@ -1,3 +1,11 @@
+import {
+  THINKING_LEVELS,
+  type AgentType,
+  type RetainedAgentType,
+  type ThinkingLevel,
+} from "../types.ts";
+import type { ModelSelectionMode } from "./settings.ts";
+
 const MODEL_IDENTITY = /^[^\s/]+\/[^\s]+$/;
 
 function validateModelPreference(value: unknown, label: string): string {
@@ -27,6 +35,35 @@ export function getModelPreferences(type: {
   }
   if (hasModel) return [validateModelPreference(type.model, "model")];
   return undefined;
+}
+
+export function assertModelChoiceAllowed(mode: ModelSelectionMode | undefined): void {
+  if (mode === "use-current")
+    throw new Error("Model picking is Use Current and cannot run an explicit model choice.");
+}
+
+/** Exact identities win, so IDs containing a colon are not mistaken for thinking overrides. */
+export function chooseModel(type: AgentType, choice: string): RetainedAgentType {
+  const preferences = getModelPreferences(type);
+  if (!preferences)
+    throw new Error(
+      `Agent type ${JSON.stringify(type.name)} has no models list, so it runs on its parent's model; omit model.`,
+    );
+  const colon = choice.lastIndexOf(":");
+  const suffix = choice.slice(colon + 1) as ThinkingLevel;
+  const split = !preferences.includes(choice) && colon !== -1 && THINKING_LEVELS.includes(suffix);
+  const model = split ? choice.slice(0, colon) : choice;
+  if (!preferences.includes(model))
+    throw new Error(
+      `Agent type ${JSON.stringify(type.name)} allows models [${preferences.join(", ")}], not ${JSON.stringify(model)}.`,
+    );
+  const { model: _legacy, ...rest } = type;
+  return {
+    ...rest,
+    models: [model],
+    explicitModel: true,
+    ...(split ? { thinkingLevel: suffix } : {}),
+  };
 }
 
 export function modelIdentity(model: { provider: string; id: string }): string {

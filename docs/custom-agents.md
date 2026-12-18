@@ -121,7 +121,7 @@ Ask the main model to use it: _"spawn an api-scout at `stripe-webhooks` to check
 | ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`             | yes      | Type name used in `agent_spawn`                                                                                                                                     |
 | `description`      | yes      | Shown to the parent model so it knows when to pick this type                                                                                                        |
-| `models`           | no       | Ordered `provider/model-id` preferences. How they're used depends on [Model Picking](settings.md#model-picking-modelselection). Omit to inherit the parent's model. |
+| `models`           | no       | Ordered `provider/model-id` preferences. How they're used depends on [Model Picking](settings.md#model-picking-modelselection). An explicit `agent_spawn` choice must be on this list. Omit to inherit the parent's model. |
 | `thinkingLevel`    | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Clamped to what the model supports.                                                                      |
 | `tools`            | no       | `allow` / `block` lists of exact tool names. Applied per [Tool Filtering](settings.md#tool-filtering-toolfiltering).                                                |
 | `allowedAgents`    | no       | Child type policy: `'*'`/`['*']` allows every configured type, an explicit name list allows only those types, and omitted/`[]` allows none.                         |

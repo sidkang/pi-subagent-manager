@@ -57,6 +57,14 @@ test(
           "off uses the first available preference even outside scope",
         );
 
+        const pinned = await tool<ThreadView>(session, "agent_spawn", {
+          path: "pinned",
+          type: "ordered",
+          task: "Work",
+          model: "integration-test/offline-alt",
+        });
+        assert.equal(pinned.state, "completed", "available mode permits the explicit choice");
+
         const settingsPath = join(directory, "subagent-manager", "settings.json");
         await writeFile(settingsPath, JSON.stringify({ modelSelection: "pick-first-scoped" }));
         await session.prompt("/agents reload");
@@ -77,6 +85,11 @@ test(
           "retained agent observes re-enabled filtering",
         );
         const count = childRequests().length;
+        await tool(session, "agent_steer", { path: "pinned", message: "Continue" });
+        const pinnedResume = await tool<ThreadView>(session, "agent_wait", { path: "pinned" });
+        assert.equal(pinnedResume.state, "failed");
+        assert.match(pinnedResume.error ?? "", /\/scoped-models/);
+        assert.equal(childRequests().length, count, "a now-unscoped explicit choice cannot switch");
         const rejected = await spawn("rejected", "unscoped");
         assert.equal(rejected.state, "failed");
         assert.match(rejected.error ?? "", /\/scoped-models/);

@@ -6,8 +6,10 @@ import type {
   DriverOptions,
   InheritedContextEntry,
   ManagerOptions,
+  RetainedAgentType,
   SavedThread,
   SavedThreadView,
+  SpawnOptions,
   ThreadService,
   ThreadEvent,
   ThreadActivity,
@@ -20,11 +22,12 @@ import { immutableTranscriptValue } from "./transcript.ts";
 import { canonicalPath, inheritContext, isDescendant, parentPath } from "./paths.ts";
 import { DEFAULT_MANAGER_SETTINGS, type ManagerSettings } from "../prefs/settings.ts";
 import { HISTORY_CAPSULE_ENTRY, historyMessage, type HistoryCapsule } from "./history.ts";
+import { assertModelChoiceAllowed, chooseModel } from "../prefs/models.ts";
 import { agentTypeAllowed, allowedAgentTypes } from "./delegation.ts";
 
 interface Record {
   view: ThreadView;
-  definition: AgentType;
+  definition: RetainedAgentType;
   inherited: AgentMessage[];
   inheritedContextEntries: InheritedContextEntry[];
   contextReady?: Promise<void>;
@@ -362,11 +365,7 @@ export class ThreadManager {
     this.records = restored;
   }
 
-  async spawn(
-    caller: string,
-    args: { path: string; type: string; task: string; wait?: boolean; timeoutMs?: number },
-    signal?: AbortSignal,
-  ): Promise<ThreadView> {
+  async spawn(caller: string, args: SpawnOptions, signal?: AbortSignal): Promise<ThreadView> {
     this.assertLive();
     if (args.timeoutMs !== undefined) assertSpawnTimeout(args.timeoutMs);
     caller = canonicalPath(caller);
@@ -407,7 +406,11 @@ export class ThreadManager {
     if (this.records.size - evictions.length >= maxThreads)
       throw new Error("Total thread limit reached");
     this.assertCapacity();
-    const type = structuredClone(this.options.getType(args.type));
+    let type: RetainedAgentType = structuredClone(this.options.getType(args.type));
+    if (args.model !== undefined) {
+      assertModelChoiceAllowed(this.options.getModelSelection?.());
+      type = chooseModel(type, args.model);
+    }
     const parentRecord = parent && parent !== "/root" ? this.record(parent) : undefined;
     this.assertStartableAncestors(path);
     if (evictions.length) this.evict(evictions, maxThreads);

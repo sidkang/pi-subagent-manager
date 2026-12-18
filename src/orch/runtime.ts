@@ -45,7 +45,12 @@ import type {
   SubagentExtensionSelection,
   ToolFilteringMode,
 } from "../prefs/settings.ts";
-import { modelIdentity, getModelPreferences, selectPreferredModel } from "../prefs/models.ts";
+import {
+  assertModelChoiceAllowed,
+  modelIdentity,
+  getModelPreferences,
+  selectPreferredModel,
+} from "../prefs/models.ts";
 import {
   isModelFailureFallthroughEligible,
   modelFailureLadderKey,
@@ -478,22 +483,25 @@ export function createDriverFactory(
     }
     const restored = options.sessionFile ? sessionManager.buildSessionContext() : undefined;
     const modelSelection = getModelSelection();
-    // Use Current ignores definition preferences, including for restored/nested sessions.
+    const explicitModel = options.type.explicitModel === true;
+    if (explicitModel) assertModelChoiceAllowed(modelSelection);
+    // Automatic spawns in Use Current ignore definition preferences, even on reopen.
     const modelPreferences =
       modelSelection === "use-current" ? undefined : getModelPreferences(options.type);
     const stickyKey =
-      modelPreferences === undefined
+      explicitModel || modelPreferences === undefined
         ? undefined
         : modelFailureLadderKey(options.type.name, modelPreferences);
     const stickyEnabled = () => getModelFailureFallthrough() && stickyKey !== undefined;
     let preferenceFloor: string | undefined;
-    const floorEntry = !stickyEnabled()
-      ? [...sessionManager.getBranch()]
-          .reverse()
-          .find(
-            (entry) => entry.type === "custom" && entry.customType === MODEL_FAILOVER_FLOOR_TYPE,
-          )
-      : undefined;
+    const floorEntry =
+      !explicitModel && !stickyEnabled()
+        ? [...sessionManager.getBranch()]
+            .reverse()
+            .find(
+              (entry) => entry.type === "custom" && entry.customType === MODEL_FAILOVER_FLOOR_TYPE,
+            )
+        : undefined;
     if (floorEntry?.type === "custom") {
       const floor = (floorEntry.data as { model?: unknown } | undefined)?.model;
       if (typeof floor !== "string")
@@ -891,6 +899,7 @@ export function createDriverFactory(
       currentIdentity: string | undefined,
       liveScopedModels: readonly ScopedModel[],
     ) => {
+      if (explicitModel) assertModelChoiceAllowed(getModelSelection());
       if (modelPreferences === undefined) return;
       const preferredIdentity = selectModelPreference(liveScopedModels, filteringEnabled());
       if (!preferredIdentity) return;
@@ -914,6 +923,14 @@ export function createDriverFactory(
       if (key !== lastScopedModelsKey) {
         session.setScopedModels([...liveScopedModels]);
         lastScopedModelsKey = key;
+      }
+      if (explicitModel) {
+        assertScopedRequestAuthorized(
+          session.model && modelIdentity(session.model),
+          liveScopedModels,
+        );
+        updateResolved();
+        return;
       }
       if ((!stickyEnabled() && !filteringEnabled()) || modelPreferences === undefined) {
         updateResolved();
@@ -1161,12 +1178,17 @@ export function createDriverFactory(
       // Compaction and branch-summary requests are auxiliary and must never acquire ladder replay.
       if (stickyEnabled() && isAuxiliaryRequest(context))
         return streamFunction(requestModel, context, streamOptions);
+      if (explicitModel) {
+        streamOptions?.signal?.throwIfAborted();
+        await mirrorRuntimeAuth(requestModel.provider);
+        streamOptions?.signal?.throwIfAborted();
+      }
       const alignedModel = await alignStickyRequest(requestModel, streamOptions?.signal);
       assertScopedRequestAuthorized(
         modelIdentity(alignedModel),
         normalizeScopedModels(getRootContext().scopedModels),
       );
-      if (modelPreferences === undefined)
+      if (explicitModel || modelPreferences === undefined)
         return streamFunction(alignedModel, context, streamOptions);
       streamOptions?.signal?.throwIfAborted();
       const first = await startModelAttempt(alignedModel, context, streamOptions);
