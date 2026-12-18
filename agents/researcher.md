@@ -1,13 +1,13 @@
 ---
 name: researcher
-icon: ''
-description: Evidence-backed local/remote codebase and internet research; source verification, versioned citations, and decision-ready synthesis
+icon: ""
+description: Trace and verify codebase or external evidence, then synthesize sourced findings.
 modelSuggestions:
-  - gemini-4-argon
-  - gpt-5.6-sol
-  - muse-spark-1.3
   - sonnet-5.5
-thinkingLevel: high
+  - gpt-6.1-terra
+  - gemini-4-hydrogen
+  - deepseek-v4.1-flash-1017
+thinkingLevel: medium
 color: syntaxVariable
 tools:
   allow:

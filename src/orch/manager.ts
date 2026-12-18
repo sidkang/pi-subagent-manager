@@ -4,11 +4,13 @@ import type {
   AgentDriver,
   AgentType,
   DriverOptions,
+  InheritedContextEntry,
   ManagerOptions,
   SavedThread,
   SavedThreadView,
   ThreadService,
   ThreadEvent,
+  ThreadActivity,
   ThreadView,
   TranscriptListener,
   TranscriptObservation,
@@ -17,14 +19,18 @@ import type {
 import { immutableTranscriptValue } from "./transcript.ts";
 import { canonicalPath, inheritContext, isDescendant, parentPath } from "./paths.ts";
 import { DEFAULT_MANAGER_SETTINGS, type ManagerSettings } from "../prefs/settings.ts";
-import { chooseModel } from "../prefs/models.ts";
+import { HISTORY_CAPSULE_ENTRY, historyMessage, type HistoryCapsule } from "./history.ts";
+import { agentTypeAllowed, allowedAgentTypes } from "./delegation.ts";
 
 interface Record {
   view: ThreadView;
   definition: AgentType;
   inherited: AgentMessage[];
+  inheritedContextEntries: InheritedContextEntry[];
   contextReady?: Promise<void>;
   contextPending?: boolean;
+  /** Freeze inheritance policy at reservation, including while a restored parent opens. */
+  compactHistory?: boolean;
   startup: AbortController;
   driver?: AgentDriver;
   initializing?: Promise<AgentDriver>;
@@ -42,6 +48,7 @@ interface Record {
   timeoutTimer?: ReturnType<typeof setTimeout>;
   pauseRequested: boolean;
   stopRequested: boolean;
+  wakeParentRequested?: boolean;
   observationRevision?: number;
   driverGeneration?: number;
   transcriptSource?: TranscriptSnapshot;
@@ -56,8 +63,8 @@ interface Record {
 const RECENT_ACTIVITY_LIMIT = 12;
 const active = (view: Pick<ThreadView, "state">) =>
   view.state === "starting" || view.state === "running";
-export const MIN_SPAWN_TIMEOUT_MS = 30_000;
-export const MAX_SPAWN_TIMEOUT_MS = 300_000;
+const MIN_SPAWN_TIMEOUT_MS = 30_000;
+const MAX_SPAWN_TIMEOUT_MS = 300_000;
 function assertSpawnTimeout(timeoutMs: number): void {
   if (
     !Number.isInteger(timeoutMs) ||
@@ -109,13 +116,20 @@ export class ThreadManager {
 
   /** Preview eligible completed sessions without changing retained records. */
   reapCandidates(only?: readonly string[]): string[] {
+    return this.settledCandidates(["completed"], only);
+  }
+
+  private settledCandidates(
+    states: readonly ThreadView["state"][],
+    only?: readonly string[],
+  ): string[] {
     this.assertLive();
     const records = [...this.records.values()];
     const eligible = new Set(
       records
         .filter((record) => !only || only.includes(record.view.path))
         .filter(
-          (record) => record.view.state === "completed" && (!record.initializing || record.driver),
+          (record) => states.includes(record.view.state) && (!record.initializing || record.driver),
         )
         .filter(
           (record) =>
@@ -142,17 +156,47 @@ export class ThreadManager {
 
   /** Revalidate an optional confirmed snapshot before forgetting sessions. */
   reap(only?: readonly string[]): string[] {
-    const reaped: string[] = [];
-    for (const path of this.reapCandidates(only)) {
-      const record = this.records.get(path)!;
-      this.clearTimeout(record);
-      record.detachTranscript?.();
-      record.transcriptListeners?.clear();
-      record.driver?.dispose();
-      this.records.delete(record.view.path);
-      reaped.push(record.view.path);
-    }
+    const reaped = this.reapCandidates(only);
+    for (const path of reaped) this.forget(path);
     return reaped;
+  }
+
+  private forget(path: string): void {
+    const record = this.records.get(path)!;
+    this.clearTimeout(record);
+    record.detachTranscript?.();
+    record.transcriptListeners?.clear();
+    record.driver?.dispose();
+    this.records.delete(path);
+  }
+
+  private evict(paths: string[], maxThreads: number): void {
+    const retained = this.records.size;
+    for (const path of paths) this.forget(path);
+    try {
+      this.options.onThreadsEvicted?.({
+        policy: this.options.threadLimitPolicy ?? DEFAULT_MANAGER_SETTINGS.threadLimitPolicy,
+        retained,
+        maxThreads,
+        paths,
+      });
+    } catch {
+      /* A notice must never fail the spawn that freed the slot. */
+    }
+  }
+
+  /** Oldest settled leaves outside the new thread's ancestry; completed before paused/stopped. */
+  private threadsToEvict(spawnPath: string, count: number): string[] {
+    const policy = this.options.threadLimitPolicy ?? DEFAULT_MANAGER_SETTINGS.threadLimitPolicy;
+    const paths = [...this.records.keys()];
+    const evictable = (path: string) =>
+      !isDescendant(spawnPath, path) && !paths.some((other) => isDescendant(other, path));
+    return [
+      ...this.reapCandidates(),
+      ...(policy === "rotate" ? this.settledCandidates(["paused", "stopped"]) : []),
+    ]
+      .filter(evictable)
+      .slice(0, count);
   }
 
   /** Bind authority once; models and the user UI share this small composable service. */
@@ -172,10 +216,30 @@ export class ThreadManager {
       steer: (path, message, timeoutMs) => this.steer(caller, path, message, timeoutMs),
       wait: (path, timeoutMs, signal) => this.wait(caller, path, timeoutMs, signal),
       update: (message) => this.update(caller, message),
-      pause: (reason) => this.pause(caller, reason),
-      stop: (path) => this.stop(caller, path),
+      pause: (reason, wakeParent) => this.pause(caller, reason, wakeParent),
+      stop: (path, wakeParent) => this.stop(caller, path, wakeParent),
     };
   }
+  private canSpawnChildren(path: string): boolean {
+    const segments = path.slice(1).split("/");
+    if (this.options.maxLevels === undefined && this.options.maxDepth !== undefined) {
+      // A main root may still start an independent agent at maxDepth 0; worker
+      // callers can only continue beneath their own path.
+      return path === "/root" || segments.length - 1 < this.options.maxDepth;
+    }
+    const level = segments.length + (segments[0] === "root" ? 0 : 1);
+    return level < (this.options.maxLevels ?? DEFAULT_MANAGER_SETTINGS.maxLevels);
+  }
+
+  /** Discovery uses the caller's frozen definition and current delegation capacity. */
+  allowedTypes(caller: string, configured: AgentType[]): AgentType[] {
+    caller = canonicalPath(caller);
+    const definition = caller === "/root" ? undefined : this.record(caller).definition;
+    if (!this.canSpawnChildren(caller)) return [];
+    if (!definition) return structuredClone(configured);
+    return allowedAgentTypes(definition, configured).map((type) => structuredClone(type));
+  }
+
   get(path: string, caller = "/root"): ThreadView {
     path = canonicalPath(path, caller);
     this.assertAccess(caller, path, true);
@@ -199,18 +263,6 @@ export class ThreadManager {
     return view.output ?? "";
   }
   saved(): SavedThread[] {
-    return this.snapshot(true);
-  }
-  /**
-   * Same content as saved(), but `definition` and `inherited` are the live references.
-   * Both are replaced wholesale, never edited in place, so persistence can compare them by
-   * identity instead of cloning. Callers must treat the result as read-only.
-   */
-  savedForPersist(): SavedThread[] {
-    return this.snapshot(false);
-  }
-  private snapshot(clone: boolean): SavedThread[] {
-    const copy = <T>(value: T): T => (clone ? structuredClone(value) : value);
     return [...this.records.values()].map((record) => {
       const current = this.view(record);
       // Explicit durable schema: adding UI fields must not silently change session storage.
@@ -243,8 +295,14 @@ export class ThreadManager {
       if (active(view)) view.status = view.state === "running" ? "Working" : "Starting";
       return {
         view,
-        definition: copy(record.definition),
-        ...(!view.sessionFile && !record.contextPending ? { inherited: copy(record.inherited) } : {}),
+        definition: structuredClone(record.definition),
+        ...(record.contextPending ? { compactHistory: record.compactHistory === true } : {}),
+        ...(!view.sessionFile && !record.contextPending
+          ? {
+              inherited: structuredClone(record.inherited),
+              inheritedContextEntries: structuredClone(record.inheritedContextEntries),
+            }
+          : {}),
       };
     });
   }
@@ -285,8 +343,10 @@ export class ThreadManager {
         view,
         definition: structuredClone(item.definition),
         inherited: structuredClone(item.inherited ?? []),
+        inheritedContextEntries: structuredClone(item.inheritedContextEntries ?? []),
         // A reservation saved before its lexical parent opened has no snapshot yet.
         contextPending: !view.sessionFile && item.inherited === undefined && view.parent !== null,
+        compactHistory: item.compactHistory === true,
         startup: new AbortController(),
         ...(Object.prototype.hasOwnProperty.call(savedView, "sessionLeafId")
           ? { sessionLeafId }
@@ -304,14 +364,7 @@ export class ThreadManager {
 
   async spawn(
     caller: string,
-    args: {
-      path: string;
-      type: string;
-      task: string;
-      wait?: boolean;
-      timeoutMs?: number;
-      model?: string;
-    },
+    args: { path: string; type: string; task: string; wait?: boolean; timeoutMs?: number },
     signal?: AbortSignal,
   ): Promise<ThreadView> {
     this.assertLive();
@@ -342,27 +395,43 @@ export class ThreadManager {
         : level > maxLevels
     )
       throw new Error("Agent depth limit reached");
-    if (this.records.size >= (this.options.maxThreads ?? DEFAULT_MANAGER_SETTINGS.maxThreads))
+    if (caller !== "/root" && !agentTypeAllowed(this.record(caller).definition, args.type)) {
+      const callerType = this.record(caller).definition.name;
+      throw new Error(`Agent type ${callerType} is not allowed to spawn child type ${args.type}`);
+    }
+    const maxThreads = this.options.maxThreads ?? DEFAULT_MANAGER_SETTINGS.maxThreads;
+    const evictions =
+      this.records.size >= maxThreads
+        ? this.threadsToEvict(path, this.records.size - maxThreads + 1)
+        : [];
+    if (this.records.size - evictions.length >= maxThreads)
       throw new Error("Total thread limit reached");
     this.assertCapacity();
-    let type = structuredClone(this.options.getType(args.type));
-    if (args.model !== undefined) {
-      if (this.options.getModelSelection?.() === "use-current")
-        throw new Error(
-          "Model picking is Use Current, so every agent runs on the main model; omit model.",
-        );
-      // The narrowed copy is the retained definition, so reopened sessions keep the choice.
-      type = chooseModel(type, args.model);
-    }
+    const type = structuredClone(this.options.getType(args.type));
     const parentRecord = parent && parent !== "/root" ? this.record(parent) : undefined;
     this.assertStartableAncestors(path);
+    if (evictions.length) this.evict(evictions, maxThreads);
     // Reservation is synchronous: subtree cancellation sees children even during lazy parent reopen.
-    const inherited =
-      parent === "/root"
-        ? inheritContext(this.options.rootSnapshot())
+    const compactHistory = !!parent && this.options.forkHistorySummaries === true;
+    const snapshot = compactHistory
+      ? parent === "/root"
+        ? this.historyContext(parent, this.options.rootHistory?.())
         : parentRecord?.driver
-          ? inheritContext(parentRecord.driver.snapshot())
-          : [];
+          ? this.historyContext(parent!, parentRecord.driver.history?.())
+          : { inherited: [], inheritedContextEntries: [] }
+      : {
+          inherited:
+            parent === "/root"
+              ? inheritContext(this.options.rootSnapshot())
+              : parentRecord?.driver
+                ? inheritContext(parentRecord.driver.snapshot())
+                : [],
+          inheritedContextEntries: structuredClone(
+            parent === "/root"
+              ? (this.options.rootContextEntries?.() ?? [])
+              : (parentRecord?.driver?.contextEntries?.() ?? []),
+          ),
+        };
     const now = Date.now();
     const record: Record = {
       view: {
@@ -383,7 +452,8 @@ export class ThreadManager {
         outputTokens: 0,
       },
       definition: type,
-      inherited,
+      ...snapshot,
+      compactHistory,
       contextPending: !!(parentRecord && !parentRecord.driver),
       startup: new AbortController(),
       pauseRequested: false,
@@ -496,23 +566,26 @@ export class ThreadManager {
     });
     return this.view(record);
   }
-  pause(caller: string, reason: string): ThreadView {
+  pause(caller: string, reason: string, wakeParent = false): ThreadView {
     const record = this.record(caller);
     if (!active(record.view)) throw new Error("Only a working child may pause itself");
     record.pauseRequested = true;
+    if (wakeParent) record.wakeParentRequested = true;
     record.view.status = reason.trim() || "Awaiting further input";
     delete record.view.summary;
     this.touch(record);
     // Remains running until the SDK settles. No interim final answer leaks through wait().
     return this.view(record);
   }
-  async stop(caller: string, path: string): Promise<ThreadView> {
+  async stop(caller: string, path: string, wakeParent = false): Promise<ThreadView> {
     path = canonicalPath(path, caller);
     this.assertAccess(caller, path);
     const record = this.record(path);
     const targets = [...this.records.values()].filter(
       (item) => item === record || (isDescendant(item.view.path, path) && active(item.view)),
     );
+    if (wakeParent && active(record.view)) record.wakeParentRequested = true;
+    const runs = new Map(targets.map((item) => [item, { id: item.runId, run: item.run }]));
     for (const item of targets) {
       item.stopRequested = true;
       item.startup.abort();
@@ -521,7 +594,8 @@ export class ThreadManager {
     await Promise.all(
       targets.map(async (item) => {
         if (item.driver) await item.driver.abort();
-        await item.run;
+        await runs.get(item)!.run;
+        if (item.runId !== runs.get(item)!.id) return;
         item.view.state = "stopped";
         item.view.status = "Stopped; session retained";
         delete item.view.output;
@@ -630,10 +704,32 @@ export class ThreadManager {
     }
     return parts.slice(-2).join("\n---\n").slice(-2000);
   }
-  async deliver(path: string, content: string): Promise<void> {
+  async deliver(path: string, content: string, wakeParent = false): Promise<void> {
     // Restored parents may be idle and unopened; reports still belong in their retained transcript.
-    const driver = await this.ensureDriver(this.record(path), true);
+    const record = this.record(path);
+    const driver = await this.ensureDriver(record, true);
+    const admission =
+      wakeParent && active(record.view) && !record.pauseRequested && !record.stopRequested
+        ? { driver, runId: record.runId, run: record.run }
+        : undefined;
     await driver.sendUpdate(content);
+    if (!admission) return;
+    if (
+      record.driver !== admission.driver ||
+      record.runId !== admission.runId ||
+      record.run !== admission.run ||
+      !active(record.view) ||
+      record.pauseRequested ||
+      record.stopRequested
+    )
+      return;
+    const wake =
+      "A child settlement requested your attention (see the preceding subagent update). " +
+      "Inspect it and continue or recap the work as appropriate.";
+    // Follow-up, unlike steering, waits until the current turn reaches a safe boundary.
+    if (!driver.followUp) throw new Error("The parent driver does not support safe follow-up wake");
+    await driver.followUp(wake);
+    // The update remains retained if the SDK has already closed follow-up admission.
   }
   async shutdown(): Promise<void> {
     this.disposed = true;
@@ -662,6 +758,7 @@ export class ThreadManager {
     this.freezeElapsed(record);
     record.pauseRequested = false;
     record.stopRequested = false;
+    record.wakeParentRequested = false;
     record.startup = new AbortController();
     record.view.state = "starting";
     record.view.status = "Starting";
@@ -723,6 +820,7 @@ export class ThreadManager {
             thread: this.view(record),
             recipient: record.view.parent ?? record.view.owner,
             async: record.async === true,
+            ...(record.wakeParentRequested ? { wakeParent: true } : {}),
           });
       }
     });
@@ -747,8 +845,10 @@ export class ThreadManager {
           const parentSessionFile = this.lexicalParentSessionFile(record);
           const options: DriverOptions = {
             path: record.view.path,
+            canSpawnChildren: this.canSpawnChildren(record.view.path),
             type: record.definition,
             inherited: record.inherited,
+            inheritedContextEntries: record.inheritedContextEntries,
             tools: this.options.toolsFor(record.view.path),
             parentPath: record.view.parent,
             sessionFile: record.view.sessionFile,
@@ -760,7 +860,8 @@ export class ThreadManager {
                   this.disposed ||
                   this.records.get(record.view.path) !== record ||
                   (diagnosticDriver ? record.driver !== diagnosticDriver : signal.aborted)
-                ) return;
+                )
+                  return;
                 record.view.diagnostics = [
                   ...(record.view.diagnostics ?? []),
                   event.diagnostic,
@@ -795,7 +896,10 @@ export class ThreadManager {
               if (active(record.view) && !record.pauseRequested) {
                 record.view.status = event.text;
                 this.touch(record);
-                this.recordActivity(record, event.detail ? `${event.text} ${event.detail}` : event.text);
+                this.recordActivity(
+                  record,
+                  event.detail ? `${event.text} ${event.detail}` : event.text,
+                );
               }
             },
             ...(parentSessionFile ? { parentSessionFile } : {}),
@@ -876,7 +980,8 @@ export class ThreadManager {
   private recordActivity(record: Record, line: string): void {
     const recent = (record.recentActivity ??= []);
     recent.push(line.slice(0, 600));
-    if (recent.length > RECENT_ACTIVITY_LIMIT) recent.splice(0, recent.length - RECENT_ACTIVITY_LIMIT);
+    if (recent.length > RECENT_ACTIVITY_LIMIT)
+      recent.splice(0, recent.length - RECENT_ACTIVITY_LIMIT);
     if (!this.options.onActivity || this.disposed) return;
     try {
       this.options.onActivity({
@@ -885,13 +990,15 @@ export class ThreadManager {
         task: record.view.task,
         run: record.runId ?? 0,
         recent: [...recent],
+        anchor: record.driver?.historyAnchor?.(),
+        at: Date.now(),
       });
     } catch {
       /* Optional labs feature: never interrupt a runner. */
     }
   }
   /** [labs] Apply a generated one-line summary; false when stale (run changed, settled, paused or gone). */
-  setSummary(path: string, run: number, summary: string): boolean {
+  setSummary(path: string, run: number, summary: string, sampled?: ThreadActivity): boolean {
     const record = this.records.get(path);
     const text = summary.replace(/\s+/g, " ").trim();
     if (
@@ -904,7 +1011,17 @@ export class ThreadManager {
       record.stopRequested
     )
       return false;
-    if (record.view.summary === text) return true;
+    if (this.options.forkHistorySummaries && sampled?.path === path && sampled.run === run) {
+      try {
+        record.driver?.appendHistory?.(
+          { path, run, at: sampled.at ?? Date.now(), text },
+          sampled.anchor,
+        );
+      } catch {
+        // A failed journal append must not interrupt an agent or its live status.
+      }
+    }
+    if (this.options.housekeepingEnabled === false || record.view.summary === text) return true;
     record.view.summary = text;
     // Display-only: a metrics event refreshes UI without rewriting persisted registry/cost state.
     if (!this.disposed) this.emit({ kind: "metrics", thread: this.view(record) });
@@ -992,11 +1109,32 @@ export class ThreadManager {
     record.view.elapsedMs = (record.view.elapsedMs ?? 0) + Math.max(0, Date.now() - startedAt);
     delete record.view.startedAt;
   }
+  private historyContext(
+    parent: string,
+    history?: HistoryCapsule,
+  ): {
+    inherited: AgentMessage[];
+    inheritedContextEntries: InheritedContextEntry[];
+  } {
+    const capsule: HistoryCapsule = structuredClone(
+      history ?? { version: 1, observations: [], omitted: 0 },
+    );
+    return {
+      inherited: [historyMessage(capsule, parent)],
+      inheritedContextEntries: [{ customType: HISTORY_CAPSULE_ENTRY, data: capsule }],
+    };
+  }
+
   private prepareInheritedContext(record: Record, readOnly = false): Promise<void> | undefined {
     if (!record.contextPending) return record.contextReady;
     if (record.contextReady) return record.contextReady;
     if (!record.view.parent || record.view.parent === "/root") {
-      record.inherited = inheritContext(this.options.rootSnapshot());
+      if (record.compactHistory) {
+        Object.assign(record, this.historyContext("/root", this.options.rootHistory?.()));
+      } else {
+        record.inherited = inheritContext(this.options.rootSnapshot());
+        record.inheritedContextEntries = structuredClone(this.options.rootContextEntries?.() ?? []);
+      }
       record.contextPending = false;
       return undefined;
     }
@@ -1004,7 +1142,12 @@ export class ThreadManager {
     let ready!: Promise<void>;
     ready = this.ensureDriver(parentRecord, readOnly)
       .then((driver) => {
-        record.inherited = inheritContext(driver.snapshot());
+        if (record.compactHistory) {
+          Object.assign(record, this.historyContext(record.view.parent!, driver.history?.()));
+        } else {
+          record.inherited = inheritContext(driver.snapshot());
+          record.inheritedContextEntries = structuredClone(driver.contextEntries?.() ?? []);
+        }
         record.contextPending = false;
         if (record.contextReady === ready) record.contextReady = undefined;
         this.touch(record);

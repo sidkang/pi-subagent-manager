@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  chooseModel,
   getModelPreferences,
   selectPreferredModel,
   ModelPreferenceError,
@@ -52,6 +51,26 @@ test("selectPreferredModel uses preference order and returns undefined without p
   assert.equal(selectPreferredModel({ name: "w" }, [], false), undefined);
 });
 
+test("selectPreferredModel respects a monotonic floor and fails closed for stale markers", () => {
+  const type = { name: "researcher", models: ["p/first", "p/second", "p/third"] };
+  assert.equal(
+    selectPreferredModel(type, eligible("p/first", "p/second", "p/third"), true, "p/second"),
+    "p/second",
+  );
+  assert.equal(
+    selectPreferredModel(type, eligible("p/first", "p/third"), true, "p/second", false),
+    "p/third",
+  );
+  assert.throws(
+    () => selectPreferredModel(type, eligible("p/first"), true, "p/second"),
+    /at or after failover floor p\/second/,
+  );
+  assert.throws(
+    () => selectPreferredModel(type, eligible("p/first"), true, "p/removed"),
+    /persisted model failover floor[\s\S]*p\/removed[\s\S]*Restore/,
+  );
+});
+
 test("selectPreferredModel errors name the agent, preferences and available models per filtering mode", () => {
   const type = { name: "researcher", models: ["p/preferred", "p/fallback"] };
   assert.throws(
@@ -67,44 +86,6 @@ test("selectPreferredModel errors name the agent, preferences and available mode
       return true;
     },
   );
-});
-
-test("chooseModel narrows a copy to one listed model and reads pi's :thinking suffix", () => {
-  const type = {
-    name: "worker",
-    models: ["p/first", "cursor/x@1m:fast", "p/odd:high"],
-    thinkingLevel: "low" as const,
-  };
-  const before = structuredClone(type);
-  assert.deepEqual(chooseModel(type, "p/first"), { ...type, models: ["p/first"] });
-  assert.deepEqual(chooseModel(type, "p/first:xhigh"), {
-    ...type,
-    models: ["p/first"],
-    thinkingLevel: "xhigh",
-  });
-  assert.deepEqual(chooseModel(type, "cursor/x@1m:fast").models, ["cursor/x@1m:fast"]);
-  assert.deepEqual(chooseModel(type, "cursor/x@1m:fast:max"), {
-    ...type,
-    models: ["cursor/x@1m:fast"],
-    thinkingLevel: "max",
-  });
-  assert.deepEqual(chooseModel(type, "p/odd:high"), { ...type, models: ["p/odd:high"] });
-  assert.deepEqual(chooseModel({ name: "legacy", model: "p/legacy" }, "p/legacy:max"), {
-    name: "legacy",
-    models: ["p/legacy"],
-    thinkingLevel: "max",
-  });
-  assert.deepEqual(type, before);
-});
-
-test("chooseModel refuses models outside the list and types that inherit their model", () => {
-  const type = { name: "reviewer", models: ["p/first", "p/second"] };
-  assert.throws(
-    () => chooseModel(type, "p/other:high"),
-    /reviewer[\s\S]*\[p\/first, p\/second\][\s\S]*"p\/other"/,
-  );
-  assert.throws(() => chooseModel(type, "p/first:fast"), /"p\/first:fast"/);
-  assert.throws(() => chooseModel({ name: "inherits" }, "p/first"), /inherits[\s\S]*omit model/);
 });
 
 test("agent_types exposes only names, descriptions and resolved settings in compact text", async () => {
@@ -139,13 +120,7 @@ test("agent_types exposes only names, descriptions and resolved settings in comp
   const before = structuredClone(types);
   const output = await tool.execute("list-types", {}, undefined, undefined, {} as never);
   assert.deepEqual(output.details, [
-    {
-      name: "worker",
-      description: "Worker",
-      model: "p/second",
-      thinkingLevel: "high",
-      models: ["p/second", "p/first"],
-    },
+    { name: "worker", description: "Worker", model: "p/second", thinkingLevel: "high" },
     { name: "legacy", description: "Worker", model: "p/legacy", thinkingLevel: "low" },
     { name: "suggested", description: "Worker", model: "p/inherited", thinkingLevel: "low" },
   ]);
@@ -153,12 +128,14 @@ test("agent_types exposes only names, descriptions and resolved settings in comp
     {
       type: "text",
       text: [
-        "worker (p/second, thinking: high; models: p/second, p/first): Worker",
+        "worker (p/second, thinking: high): Worker",
         "legacy (p/legacy, thinking: low): Worker",
         "suggested (p/inherited, thinking: low): Worker",
       ].join("\n"),
     },
   ]);
+  assert.deepEqual(output.structuredContent, output.details);
+  assert.equal((tool.outputSchema as { type?: string }).type, "array");
   assert.deepEqual(types, before);
   types[0]!.description = "Updated description";
   const updated = await tool.execute("reload", {}, undefined, undefined, {} as never);
@@ -202,31 +179,6 @@ test("agent_types keeps unavailable entries without failing the whole listing an
   types = [];
   const empty = await tool.execute("empty", {}, undefined, undefined, {} as never);
   assert.deepEqual(empty.details, []);
+  assert.deepEqual(empty.structuredContent, []);
   assert.deepEqual(empty.content, [{ type: "text", text: "No agent types available." }]);
-});
-
-test("agent_types hides choosable models under Use Current and shows them again when switched back", async () => {
-  let mode: "use-current" | "pick-first-scoped" = "use-current";
-  const types: AgentType[] = [
-    { name: "worker", description: "Worker", models: ["p/a", "p/b"], systemPrompt: "Work" },
-  ];
-  const tool = agentTools(
-    () => {
-      throw new Error("Listing types must not require a running manager");
-    },
-    "/root",
-    () => types,
-    (type) => ({ model: type.models![0]!, thinkingLevel: "low" }),
-    () => mode,
-  ).find((entry) => entry.name === "agent_types")!;
-  const list = () => tool.execute("l", {}, undefined, undefined, {} as never);
-  const current = await list();
-  assert.deepEqual(current.details, [
-    { name: "worker", description: "Worker", model: "p/a", thinkingLevel: "low" },
-  ]);
-  assert.doesNotMatch((current.content[0] as { text: string }).text, /models:/);
-  mode = "pick-first-scoped";
-  const picking = await list();
-  assert.deepEqual((picking.details as { models?: string[] }[])[0]!.models, ["p/a", "p/b"]);
-  assert.match((picking.content[0] as { text: string }).text, /models: p\/a, p\/b/);
 });

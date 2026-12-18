@@ -1,6 +1,14 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { ModelSelectionMode } from "./prefs/settings.ts";
+import type { HistoryCapsule, HistoryObservation } from "./orch/history.ts";
+import type { ThreadLimitPolicy } from "./prefs/settings.ts";
+
+export interface ThreadEviction {
+  policy: ThreadLimitPolicy;
+  retained: number;
+  maxThreads: number;
+  paths: string[];
+}
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -22,6 +30,8 @@ export interface AgentType {
   /** Optional literal Nerd Font glyph; displayed only when the labs setting is enabled. */
   icon?: string;
   tools?: { allow?: string[]; block?: string[] };
+  /** Child agent type names this agent may spawn. Omitted/empty denies all; ["*"] allows all. */
+  allowedAgents?: string[];
   systemPrompt: string;
   filePath?: string;
   source?: "bundled" | "user" | "project";
@@ -42,7 +52,7 @@ export interface AgentType {
   /** File path of the base definition under the customization, if any. */
   baseFilePath?: string;
 }
-export type ThreadState = "starting" | "running" | "paused" | "completed" | "failed" | "stopped";
+type ThreadState = "starting" | "running" | "paused" | "completed" | "failed" | "stopped";
 export interface ChildDiagnostic {
   level: "info" | "warning" | "error";
   message: string;
@@ -141,22 +151,37 @@ export interface TranscriptObservation {
 }
 export type TranscriptListener = (snapshot: TranscriptSnapshot) => void;
 
+/** Opaque session metadata needed to reproduce inherited context transformations. */
+export interface InheritedContextEntry {
+  customType: string;
+  data: unknown;
+}
+
 export interface AgentDriver {
   prompt(message: string): Promise<void>;
   steer(message: string): Promise<void>;
   snapshot(): AgentMessage[];
+  contextEntries?(): InheritedContextEntry[];
+  /** Branch-local sampled observations and the position at which a sample was taken. */
+  history?(): HistoryCapsule;
+  historyAnchor?(): string | null;
+  appendHistory?(observation: HistoryObservation, anchor?: string | null): boolean;
   observeTranscript?(listener: TranscriptListener): TranscriptObservation;
   output(): string;
   abort(): Promise<void>;
   dispose(): void | Promise<void>;
   sendUpdate(content: string): Promise<void> | void;
+  followUp?(message: string): Promise<boolean | void> | boolean | void;
   sessionFile?: string;
   sessionLeafId?: string | null;
 }
 export interface DriverOptions {
   path: string;
+  /** Whether the configured depth limit permits another level of children. */
+  canSpawnChildren?: boolean;
   type: AgentType;
   inherited: AgentMessage[];
+  inheritedContextEntries?: InheritedContextEntry[];
   tools: ToolDefinition[];
   onEvent(event: DriverEvent): void;
   shouldPause(): boolean;
@@ -197,6 +222,9 @@ export interface SavedThread {
   definition: AgentType;
   /** Reserved threads may not have a transcript yet; preserve their initial context. */
   inherited?: AgentMessage[];
+  inheritedContextEntries?: InheritedContextEntry[];
+  /** Inheritance policy frozen for a reservation awaiting its parent snapshot. */
+  compactHistory?: boolean;
 }
 export interface ThreadService {
   list(): ThreadView[];
@@ -206,23 +234,15 @@ export interface ThreadService {
   /** Optional for portable adapters; the runtime manager always implements this. */
   observeTranscript?(path: string, listener: TranscriptListener): Promise<TranscriptObservation>;
   spawn(
-    args: {
-      path: string;
-      type: string;
-      task: string;
-      wait?: boolean;
-      timeoutMs?: number;
-      /** `provider/model-id[:thinking]` from the type's models list. */
-      model?: string;
-    },
+    args: { path: string; type: string; task: string; wait?: boolean; timeoutMs?: number },
     signal?: AbortSignal,
   ): Promise<ThreadView>;
   /** message and/or timeoutMs (30s–5min). timeoutMs alone only re-arms a running child's report-only timeout. */
   steer(path: string, message?: string, timeoutMs?: number): Promise<ThreadView>;
   wait(path: string, timeoutMs?: number, signal?: AbortSignal): Promise<ThreadView>;
   update(message: string): ThreadView;
-  pause(reason: string): ThreadView;
-  stop(path: string): Promise<ThreadView>;
+  pause(reason: string, wakeParent?: boolean): ThreadView;
+  stop(path: string, wakeParent?: boolean): Promise<ThreadView>;
 }
 export type DriverFactory = (options: DriverOptions) => Promise<AgentDriver>;
 export type ThreadEvent =
@@ -230,7 +250,7 @@ export type ThreadEvent =
   | { kind: "change"; thread: ThreadView }
   | { kind: "metrics"; thread: ThreadView }
   | { kind: "update"; thread: ThreadView; message: string; recipient: string }
-  | { kind: "settled"; thread: ThreadView; recipient: string; async: boolean }
+  | { kind: "settled"; thread: ThreadView; recipient: string; async: boolean; wakeParent?: boolean }
   /** A spawn timeout elapsed while the child is still running. The child is NOT stopped. */
   | {
       kind: "timeout";
@@ -248,15 +268,24 @@ export interface ThreadActivity {
   run: number;
   /** Oldest to newest, bounded. */
   recent: readonly string[];
+  /** Session branch position and time when this activity sample was taken. */
+  anchor?: string | null;
+  at?: number;
 }
 export interface ManagerOptions {
   createDriver: DriverFactory;
   rootSnapshot(): AgentMessage[];
+  rootContextEntries?(): InheritedContextEntry[];
+  rootHistory?(): HistoryCapsule;
+  forkHistorySummaries?: boolean;
+  housekeepingEnabled?: boolean;
   getType(name: string): AgentType;
   toolsFor(path: string): ToolDefinition[];
   onEvent?(event: ThreadEvent): void;
   /** Called after each live activity of an active agent. Failures are ignored. */
   onActivity?(activity: ThreadActivity): void;
+  /** Called after a thread limit policy evicted agents for a new spawn. Failures are ignored. */
+  onThreadsEvicted?(eviction: ThreadEviction): void;
   /** Notification failures are diagnostic only; they must never interrupt a runner. */
   onEventError?(error: unknown, event: ThreadEvent): void;
   /** Maximum levels including the main conversation as L1; defaults to 3. */
@@ -264,7 +293,6 @@ export interface ManagerOptions {
   /** @deprecated Internal legacy path-depth override; prefer maxLevels. */
   maxDepth?: number;
   maxThreads?: number;
+  threadLimitPolicy?: ThreadLimitPolicy;
   maxConcurrent?: number;
-  /** Current model picking mode; a per-spawn model choice is refused under `use-current`. */
-  getModelSelection?(): ModelSelectionMode;
 }

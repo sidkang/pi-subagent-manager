@@ -15,12 +15,12 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ThreadService, TranscriptSnapshot, TranscriptToolState } from "../types.ts";
 import { dialogText, type DialogHost } from "./dialog.ts";
-import { AGENT_PROGRESS_INTERVAL, agentProgressIcon, agentTypeLabel } from "./ui.ts";
+import { agentProgressIcon, agentTypeLabel, loaderInterval } from "./ui.ts";
 import type { LoaderStyle } from "../prefs/settings.ts";
 import { renderTranscriptTool } from "./transcript-tool.ts";
 
 /** Transcript detail level cycled by Ctrl+O: full → preview → compact. */
-export type TranscriptDetail = "full" | "preview" | "compact";
+type TranscriptDetail = "full" | "preview" | "compact";
 const DETAIL_CYCLE: TranscriptDetail[] = ["full", "preview", "compact"];
 
 export interface AgentViewportState {
@@ -217,7 +217,10 @@ export class LiveAgentView {
       if (this.progressTimer !== undefined) clearInterval(this.progressTimer);
       this.progressTimer = undefined;
     } else if (this.progressTimer === undefined) {
-      this.progressTimer = setInterval(() => this.scheduleRender(), AGENT_PROGRESS_INTERVAL);
+      this.progressTimer = setInterval(
+        () => this.scheduleRender(),
+        loaderInterval(this.loaderStyle, this.nerdFontIcons),
+      );
       this.progressTimer.unref?.();
     }
   }

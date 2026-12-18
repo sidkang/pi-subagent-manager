@@ -1,6 +1,6 @@
 # Subagent extension limitations
 
-**[lab] Subagent extensions** (`subagentExtensions`) is experimental and **none selected by default**. It reloads selected auto-discovered/configured extension files into separate subagent sessions. Bugs and unintended consequences are possible; enable it only when your extensions are safe to run in multiple sessions.
+**[lab] Subagent extensions** (`subagentExtensions`) is experimental and uses **curated `"defaults"` by default** (enabling tested subagent-compatible extensions when installed, while soft-blocking parent-only or conflicting extensions). It reloads selected auto-discovered/configured extension files into separate subagent sessions. Bugs and unintended consequences are possible; disable or override extensions if they are not safe to run in multiple sessions.
 
 See [the setting and how to enable it](settings.md#labs-subagent-extensions-subagentextensions).
 

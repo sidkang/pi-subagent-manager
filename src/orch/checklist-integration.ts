@@ -13,9 +13,13 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
  *    persistence it writes (see {@link ChecklistMetaMirror}).
  */
 
-export const CHECKLIST_PACKAGE = "pi-checklist";
-export const CHECKLIST_MIN_MAJOR = 3;
-export const CHECKLIST_TOOL_NAMES = ["checklist_create", "checklist_read", "checklist_update"] as const;
+const CHECKLIST_PACKAGE = "pi-checklist";
+const CHECKLIST_MIN_MAJOR = 3;
+export const CHECKLIST_TOOL_NAMES = [
+  "checklist_create",
+  "checklist_read",
+  "checklist_update",
+] as const;
 /** Session entry type pi-checklist appends for every snapshot (src/index.ts CUSTOM_TYPE). */
 const CHECKLIST_ENTRY_TYPE = "pi-checklist";
 const PREFS_FILE = "pi-checklist.json";
@@ -32,7 +36,10 @@ export interface ChecklistStatus {
 /** Strict `x.y.z`: prereleases/build metadata fail closed. */
 export function checklistVersionSupported(version: unknown): boolean {
   if (typeof version !== "string") return false;
-  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version.trim());
+  const match =
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(
+      version.trim(),
+    );
   return match !== null && Number(match[1]) >= CHECKLIST_MIN_MAJOR;
 }
 
@@ -42,7 +49,9 @@ function owningPackage(file: string): { name?: unknown; version?: unknown } | un
     const manifest = join(directory, "package.json");
     if (existsSync(manifest)) {
       const parsed: unknown = JSON.parse(readFileSync(manifest, "utf8"));
-      return typeof parsed === "object" && parsed !== null ? (parsed as { name?: unknown; version?: unknown }) : undefined;
+      return typeof parsed === "object" && parsed !== null
+        ? (parsed as { name?: unknown; version?: unknown })
+        : undefined;
     }
     const parent = dirname(directory);
     if (parent === directory) return undefined;
@@ -51,7 +60,9 @@ function owningPackage(file: string): { name?: unknown; version?: unknown } | un
 }
 
 /** Identity/version/reachability of the loaded checklist tools; metadata state is separate. */
-export function detectChecklistPackage(pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">): ChecklistStatus {
+export function detectChecklistPackage(
+  pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">,
+): ChecklistStatus {
   try {
     const all = pi.getAllTools();
     const active = new Set(pi.getActiveTools());
@@ -62,14 +73,20 @@ export function detectChecklistPackage(pi: Pick<ExtensionAPI, "getAllTools" | "g
         return { eligible: false, reason: `pi-checklist tool ${name} is not loaded and active` };
       const path = tool.sourceInfo?.path;
       if (typeof path !== "string" || !isAbsolute(path))
-        return { eligible: false, reason: `${name} does not come from a pi-checklist package file` };
+        return {
+          eligible: false,
+          reason: `${name} does not come from a pi-checklist package file`,
+        };
       sources.add(realpathSync(path));
     }
     if (sources.size !== 1)
       return { eligible: false, reason: "checklist tools come from different extensions" };
     const pkg = owningPackage([...sources][0]!);
     if (pkg?.name !== CHECKLIST_PACKAGE)
-      return { eligible: false, reason: "checklist tools are not provided by the pi-checklist package" };
+      return {
+        eligible: false,
+        reason: "checklist tools are not provided by the pi-checklist package",
+      };
     if (!checklistVersionSupported(pkg.version))
       return {
         eligible: false,
@@ -77,7 +94,10 @@ export function detectChecklistPackage(pi: Pick<ExtensionAPI, "getAllTools" | "g
       };
     return { eligible: true };
   } catch (error) {
-    return { eligible: false, reason: `could not verify pi-checklist: ${error instanceof Error ? error.message : String(error)}` };
+    return {
+      eligible: false,
+      reason: `could not verify pi-checklist: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
@@ -98,7 +118,8 @@ function snapshotOf(value: unknown): { metaEnabled?: unknown } | undefined {
 
 /** The snapshot an entry carries, using pi-checklist's loadFromBranch() rules. */
 function entrySnapshot(entry: BranchEntry): { metaEnabled?: unknown } | undefined {
-  if (entry.type === "custom" && entry.customType === CHECKLIST_ENTRY_TYPE) return snapshotOf(entry.data);
+  if (entry.type === "custom" && entry.customType === CHECKLIST_ENTRY_TYPE)
+    return snapshotOf(entry.data);
   if (
     entry.type === "message" &&
     entry.message?.role === "toolResult" &&
@@ -188,19 +209,23 @@ export function checklistStatus(
   const installed = detectChecklistPackage(pi);
   if (!installed.eligible) return installed;
   if (!mirror.metaEnabled(ctx))
-    return { eligible: false, reason: "pi-checklist task meta is disabled; run /checklist settings meta" };
+    return {
+      eligible: false,
+      reason: "pi-checklist task meta is disabled; run /checklist settings meta",
+    };
   return { eligible: true };
 }
 
 /** Prompt addendum, only when the Labs opt-in AND checklist eligibility both hold. */
 export function checklistGuidance(mode: "opportunistic" | "orchestration"): string {
   const tagging =
-    'Task meta is enabled in pi-checklist: tag which agent works on each task with a flat meta object, e.g. meta: { agent: "/root/task-slug" } using the agent\'s thread path. Meta values are strings, numbers or booleans (at most 10 keys, keys ≤40 characters, strings ≤200 characters); updates merge keys and null removes a key. Set or update meta.agent when you assign, reassign or finish delegated work.';
+    'Task meta is enabled in pi-checklist: tag which agent works on each task with a flat meta object, e.g. meta: { agent: "/root/task-slug", plan: "plans/task-slug.md" } using the agent\'s thread path (and optionally a local markdown plan file). Meta values are strings, numbers or booleans (at most 10 keys, keys ≤40 characters, strings ≤200 characters); updates merge keys and null removes a key. Set or update meta.agent when you assign, reassign or finish delegated work.';
   return [
     "## pi-checklist integration",
     mode === "orchestration"
       ? "As /root in orchestration mode you MUST use checklist_create, checklist_read and checklist_update to plan, track and report orchestration work: create a task for every delegated unit and keep statuses current."
       : "When you track work with checklist_create, checklist_read or checklist_update, you may also label delegated tasks by agent. Using the checklist is optional in opportunistic mode.",
     tagging,
+    "For tasks needing an expanded plan, set meta.plan to the path of one local .txt or .md file; the assigned agent can read it if needed.",
   ].join("\n");
 }

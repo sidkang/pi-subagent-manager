@@ -440,6 +440,7 @@ test("settings show a [lab] Housekeeping model row that is Off by default", asyn
   assert.match(row.help!, /original status/);
   assert.equal(DEFAULT_MANAGER_SETTINGS.housekeepingEnabled, false);
   assert.equal(result.loaded.settings.housekeepingModel, "");
+  assert.equal(result.loaded.settings.housekeepingThinkingLevel, "low");
 });
 
 test("enabling and picking a scoped or unscoped model saves both keys and reflects them", async (t) => {
@@ -451,7 +452,7 @@ test("enabling and picking a scoped or unscoped model saves both keys and reflec
   assert.equal(result.row(1, "model").value, "Not selected");
   assert.equal(result.row(2, "enabled").value, "On", "toggle applies to the shared draft");
   assert.equal(result.row(3, "model").value, "anthropic/claude-haiku-5-5");
-  assert.equal(result.row(4, "housekeeping").value, "On · anthropic/claude-haiku-5-5");
+  assert.equal(result.row(4, "housekeeping").value, "On · anthropic/claude-haiku-5-5 · low");
   assert.equal(result.loaded.settings.housekeepingEnabled, true);
   assert.equal(result.loaded.settings.housekeepingModel, "anthropic/claude-haiku-5-5");
   assert.equal(result.applied, 1);
@@ -460,7 +461,7 @@ test("enabling and picking a scoped or unscoped model saves both keys and reflec
 
 test("enabled without a model is shown as inactive; cancelling the picker keeps the previous model", async (t) => {
   const none = await runSettings(t, ["housekeeping", "enabled", "back", "cancel"]);
-  assert.equal(none.row(3, "housekeeping").value, "On · no model selected");
+  assert.equal(none.row(3, "housekeeping").value, "On · no model selected · low");
   assert.equal(none.row(3, "housekeeping").valueColor, "warning");
   assert.equal(none.loaded.settings.housekeepingEnabled, false, "cancel does not save");
 
@@ -468,8 +469,18 @@ test("enabled without a model is shown as inactive; cancelling the picker keeps 
     global: { housekeepingEnabled: true, housekeepingModel: "openai/gpt-5-mini" },
     picks: [CANCEL],
   });
-  assert.equal(kept.row(3, "housekeeping").value, "On · openai/gpt-5-mini");
+  assert.equal(kept.row(3, "housekeeping").value, "On · openai/gpt-5-mini · low");
   assert.deepEqual(kept.pickerStarts, ["openai/gpt-5-mini"], "picker opens on the current model");
+});
+
+test("thinking level can be changed and saved with housekeeping settings", async (t) => {
+  const result = await runSettings(t, ["housekeeping", "thinkingLevel", "high", "back", "save"], {
+    global: { housekeepingEnabled: true, housekeepingModel: "openai/gpt-5-mini" },
+  });
+  assert.equal(result.menus[2]!.title, "Housekeeping thinking level");
+  assert.equal(result.row(1, "thinkingLevel").value, "low");
+  assert.equal(result.loaded.settings.housekeepingThinkingLevel, "high");
+  assert.equal(result.row(4, "housekeeping").value, "On · openai/gpt-5-mini · high");
 });
 
 test("choosing No model clears the saved model; turning summaries Off keeps it", async (t) => {

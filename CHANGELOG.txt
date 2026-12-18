@@ -1,0 +1,342 @@
+## [1.24.0]
+
+- [#126](https://github.com/championswimmer/pi-subagent-manager/pull/126) fix: align agent discovery authorization
+- [#127](https://github.com/championswimmer/pi-subagent-manager/pull/127) feat: include markdown plan path in checklist meta guidance and samples
+- [#128](https://github.com/championswimmer/pi-subagent-manager/pull/128) fix: recover finalized Codex housekeeping summaries missing the terminal event
+
+## [1.23.0]
+
+- [#125](https://github.com/championswimmer/pi-subagent-manager/pull/125) feat: add depth-aware agent delegation policies
+
+## [1.22.0]
+
+- [#124](https://github.com/championswimmer/pi-subagent-manager/pull/124) feat: add configurable housekeeping thinking level
+
+## [1.21.0]
+
+- [#122](https://github.com/championswimmer/pi-subagent-manager/pull/122) feat: add model failure fallthrough
+
+## [1.20.0]
+
+- [#119](https://github.com/championswimmer/pi-subagent-manager/pull/119) ci: use --force when fetching tags during changelog update
+- [#120](https://github.com/championswimmer/pi-subagent-manager/pull/120) feat: add compact per-version PR changelogs
+
+## [1.19.0]
+
+- [#118](https://github.com/championswimmer/pi-subagent-manager/pull/118) feat: add curated allowlist/blocklist defaults and overrides for subagent extensions
+
+## [1.18.0]
+
+- [#114](https://github.com/championswimmer/pi-subagent-manager/pull/114) feat: add threadLimitPolicy to free retained-thread slots at the limit
+- [#117](https://github.com/championswimmer/pi-subagent-manager/pull/117) feat: refresh bundled agent model suggestions
+
+## [1.17.0]
+
+- [#100](https://github.com/championswimmer/pi-subagent-manager/pull/100) fix: show live subagent cost in footer while agents run
+- [#111](https://github.com/championswimmer/pi-subagent-manager/pull/111) Propagate root shell settings to subagent runtime sessions
+- [#112](https://github.com/championswimmer/pi-subagent-manager/pull/112) fix: add runtime model failover
+
+## [1.16.0]
+
+- [#108](https://github.com/championswimmer/pi-subagent-manager/pull/108) feat: always-on completion recaps, retire the finalRecap setting
+- [#109](https://github.com/championswimmer/pi-subagent-manager/pull/109) feat: let agent_pause and agent_stop request a root wake
+- [#110](https://github.com/championswimmer/pi-subagent-manager/pull/110) fix: harden wakeParent async lifecycle
+
+## [1.15.0]
+
+- [#106](https://github.com/championswimmer/pi-subagent-manager/pull/106) feat: add compact history for forked agents
+
+## [1.14.0]
+
+- [#103](https://github.com/championswimmer/pi-subagent-manager/pull/103) fix: distinguish child tasks from inherited history
+- [#104](https://github.com/championswimmer/pi-subagent-manager/pull/104) fix: speed up braille loader animation
+- [#105](https://github.com/championswimmer/pi-subagent-manager/pull/105) feat: add checklist plan path guidance
+
+## [1.13.3]
+
+- [#102](https://github.com/championswimmer/pi-subagent-manager/pull/102) feat: show installed agents at startup
+
+## [1.13.2]
+
+- [#99](https://github.com/championswimmer/pi-subagent-manager/pull/99) fix: pass session id to housekeeping completions (opencode-go MissingSessionID)
+
+## [1.13.1]
+
+- [Compare v1.13.0...v1.13.1](https://github.com/championswimmer/pi-subagent-manager/compare/v1.13.0...v1.13.1)
+
+## [1.13.0]
+
+- [#98](https://github.com/championswimmer/pi-subagent-manager/pull/98) feat: make subagent extension allowlists portable
+
+## [1.12.0]
+
+- [Compare v1.11.0...v1.12.0](https://github.com/championswimmer/pi-subagent-manager/compare/v1.11.0...v1.12.0)
+
+## [1.11.0]
+
+- [Compare v1.10.0...v1.11.0](https://github.com/championswimmer/pi-subagent-manager/compare/v1.10.0...v1.11.0)
+
+## [1.10.0]
+
+- [#97](https://github.com/championswimmer/pi-subagent-manager/pull/97) feat: refresh bundled agent model suggestions
+
+## [1.9.0]
+
+- [#94](https://github.com/championswimmer/pi-subagent-manager/pull/94) feat: inherit context pruning state in subagents
+
+## [1.8.0]
+
+- [#93](https://github.com/championswimmer/pi-subagent-manager/pull/93) feat: route bounded coding and routine ops to tasker
+
+## [1.7.1]
+
+- [#92](https://github.com/championswimmer/pi-subagent-manager/pull/92) feat: promote footer and loader settings out of labs
+
+## [1.7.0]
+
+- [#89](https://github.com/championswimmer/pi-subagent-manager/pull/89) fix: treat empty scoped model list as unrestricted
+- [#90](https://github.com/championswimmer/pi-subagent-manager/pull/90) fix: retain subagent output after context compaction
+
+## [1.6.1]
+
+- [#88](https://github.com/championswimmer/pi-subagent-manager/pull/88) fix: expand bundled agent model suggestions with verified identifiers
+
+## [1.6.0]
+
+- [#87](https://github.com/championswimmer/pi-subagent-manager/pull/87) feat: refresh bundled agent model suggestions and researcher effort
+
+## [1.5.0]
+
+- [#85](https://github.com/championswimmer/pi-subagent-manager/pull/85) feat: default tool filtering to all except blocked
+
+## [1.4.1]
+
+- [#84](https://github.com/championswimmer/pi-subagent-manager/pull/84) fix: show npm package names in subagent extension picker
+
+## [1.4.0]
+
+- [#81](https://github.com/championswimmer/pi-subagent-manager/pull/81) feat: clarify optional delegation and maximum-depth guidance
+
+## [1.3.1]
+
+- [#80](https://github.com/championswimmer/pi-subagent-manager/pull/80) fix: show extension folder names in subagent selector
+
+## [1.3.0]
+
+- [#78](https://github.com/championswimmer/pi-subagent-manager/pull/78) fix: persist subagent registry changes as deltas
+- [#79](https://github.com/championswimmer/pi-subagent-manager/pull/79) fix: refresh cost footer during main-session activity
+
+## [1.2.1]
+
+- [#75](https://github.com/championswimmer/pi-subagent-manager/pull/75) chore(deps): fix audit vulnerabilities
+- [#76](https://github.com/championswimmer/pi-subagent-manager/pull/76) style: fix formatting
+
+## [1.2.0]
+
+- [#74](https://github.com/championswimmer/pi-subagent-manager/pull/74) feat: show effective model in agent definitions browser
+
+## [1.1.0]
+
+- [#73](https://github.com/championswimmer/pi-subagent-manager/pull/73) feat(subagents): expose versioned diagnostics capabilities
+
+## [1.0.0]
+
+- [#72](https://github.com/championswimmer/pi-subagent-manager/pull/72) feat(subagents): diagnostics channel for child extensions
+
+## [0.30.0]
+
+- [#70](https://github.com/championswimmer/pi-subagent-manager/pull/70) docs: add recorded subagent manager demo
+- [#71](https://github.com/championswimmer/pi-subagent-manager/pull/71) feat: per-extension toggle modal for subagent extensions, incl. standalone .ts/.js discovery in agent dir, legacy boolean migration, encoded Space key fix
+
+## [0.29.3]
+
+- [#67](https://github.com/championswimmer/pi-subagent-manager/pull/67) fix: stabilize animated widget navigation tests
+- [#68](https://github.com/championswimmer/pi-subagent-manager/pull/68) fix: wake parent sessions when retained agents resume
+
+## [0.29.2]
+
+- [Compare v0.29.1...v0.29.2](https://github.com/championswimmer/pi-subagent-manager/compare/v0.29.1...v0.29.2)
+
+## [0.29.1]
+
+- [#63](https://github.com/championswimmer/pi-subagent-manager/pull/63) docs: trim README to getting-started essentials
+- [#61](https://github.com/championswimmer/pi-subagent-manager/pull/61) fix: handle Pi 1.2 custom turns without a prompt
+- [#64](https://github.com/championswimmer/pi-subagent-manager/pull/64) fix: account housekeeping model usage in session stats
+- [#65](https://github.com/championswimmer/pi-subagent-manager/pull/65) fix: show housekeeping summaries in the status widget
+
+## [0.29.0]
+
+- [#60](https://github.com/championswimmer/pi-subagent-manager/pull/60) fix: show agent override scopes and full settings cascade
+- [#62](https://github.com/championswimmer/pi-subagent-manager/pull/62) feat: add labs housekeeping model for one-line agent work summaries
+
+## [0.28.1]
+
+- [#59](https://github.com/championswimmer/pi-subagent-manager/pull/59) fix: reliably continue after detached agent completion
+
+## [0.28.0]
+
+- [#56](https://github.com/championswimmer/pi-subagent-manager/pull/56) fix: give each bundled agent a distinct color
+- [#57](https://github.com/championswimmer/pi-subagent-manager/pull/57) feat: add labs checklist integration for pi-checklist meta tags
+- [#58](https://github.com/championswimmer/pi-subagent-manager/pull/58) fix: fold custom extension messages in live transcripts
+
+## [0.27.0]
+
+- [#53](https://github.com/championswimmer/pi-subagent-manager/pull/53) feat: walk status widget tree ← full ← minimal with arrow keys
+- [#54](https://github.com/championswimmer/pi-subagent-manager/pull/54) feat: restore defaults deletes the chosen scope's settings file
+- [#55](https://github.com/championswimmer/pi-subagent-manager/pull/55) docs: make ttyd tests optional via npm run test:ttyd
+
+## [0.26.0]
+
+- [#51](https://github.com/championswimmer/pi-subagent-manager/pull/51) fix: align settings override dots and restore [lab] labels
+- [#52](https://github.com/championswimmer/pi-subagent-manager/pull/52) feat: support mouse wheel scrolling in subagent session viewer
+
+## [0.25.0]
+
+- [#50](https://github.com/championswimmer/pi-subagent-manager/pull/50) feat: support Ctrl+Up/Down model reordering [skip ci]
+
+## [0.24.0]
+
+- [#49](https://github.com/championswimmer/pi-subagent-manager/pull/49) feat: /agents fork:<agent> and fresh:<agent> commands
+
+## [0.23.0]
+
+- [#46](https://github.com/championswimmer/pi-subagent-manager/pull/46) Add GitHub stars badge to README
+- [#47](https://github.com/championswimmer/pi-subagent-manager/pull/47) Add portable loader palettes and w/s model reordering
+- [#48](https://github.com/championswimmer/pi-subagent-manager/pull/48) Layer manager settings and add headless terminal testing skill
+
+## [0.22.0]
+
+- [Compare v0.21.1...v0.22.0](https://github.com/championswimmer/pi-subagent-manager/compare/v0.21.1...v0.22.0)
+
+## [0.21.1]
+
+- [#44](https://github.com/championswimmer/pi-subagent-manager/pull/44) fix: cycle subagent viewer detail with Ctrl-O in both modes
+- [#45](https://github.com/championswimmer/pi-subagent-manager/pull/45) fix: save sparse YAML agent overrides
+
+## [0.21.0]
+
+- [#43](https://github.com/championswimmer/pi-subagent-manager/pull/43) feat: configurable footer display submenu
+
+## [0.20.0]
+
+- [#40](https://github.com/championswimmer/pi-subagent-manager/pull/40) fix: compact nested agent tree indentation
+- [#41](https://github.com/championswimmer/pi-subagent-manager/pull/41) Improve subagent session viewer with native pi tool rendering
+- [#42](https://github.com/championswimmer/pi-subagent-manager/pull/42) Move agent tree metrics to the first line
+
+## [0.19.0]
+
+- [#37](https://github.com/championswimmer/pi-subagent-manager/pull/37) Fix subagent cost discovery and add lab display modes
+- [#38](https://github.com/championswimmer/pi-subagent-manager/pull/38) Clarify timer-only background agent rearming
+
+## [0.18.0]
+
+- [#35](https://github.com/championswimmer/pi-subagent-manager/pull/35) Show agent models and track subagent costs in footers
+
+## [0.17.0]
+
+- [Compare v0.16.0...v0.17.0](https://github.com/championswimmer/pi-subagent-manager/compare/v0.16.0...v0.17.0)
+
+## [0.16.0]
+
+- [#31](https://github.com/championswimmer/pi-subagent-manager/pull/31) Add confirmed agent reaping and remove redundant status command
+- [#32](https://github.com/championswimmer/pi-subagent-manager/pull/32) Add session tool pickers and hourglass completion icon
+
+## [0.15.0]
+
+- [#27](https://github.com/championswimmer/pi-subagent-manager/pull/27) fix: prevent notification failures from crashing subagent runners
+- [#28](https://github.com/championswimmer/pi-subagent-manager/pull/28) Preserve agent icons and add Labs loader families
+- [#29](https://github.com/championswimmer/pi-subagent-manager/pull/29) feat: add Reset to bundled for forked/overridden agents
+- [#30](https://github.com/championswimmer/pi-subagent-manager/pull/30) feat: subagent transcript padding, themed tool bands, newest-first agent tree
+
+## [0.14.0]
+
+- [#23](https://github.com/championswimmer/pi-subagent-manager/pull/23) fix: make agent discovery concise with resolved model settings
+- [#24](https://github.com/championswimmer/pi-subagent-manager/pull/24) Clarify fork vs fresh agent guidance
+- [#25](https://github.com/championswimmer/pi-subagent-manager/pull/25) fix: keep settled agents hidden across fresh prompts
+- [#26](https://github.com/championswimmer/pi-subagent-manager/pull/26) Keep orchestrators responsive with background agents
+
+## [0.13.0]
+
+- [#20](https://github.com/championswimmer/pi-subagent-manager/pull/20) fix(ui): remove redundant agent status lines
+- [#21](https://github.com/championswimmer/pi-subagent-manager/pull/21) feat(ui): session-only widget collapse and animated agent progress
+- [#22](https://github.com/championswimmer/pi-subagent-manager/pull/22) Settings-only agent overrides (.yml) vs full forks (.md)
+
+## [0.12.0]
+
+- [#18](https://github.com/championswimmer/pi-subagent-manager/pull/18) Preserve main-thread final responses and add Final Recap lab
+- [#19](https://github.com/championswimmer/pi-subagent-manager/pull/19) feat: three transcript detail modes + pi-style tool calls in subagent viewer
+
+## [0.11.2]
+
+- [#17](https://github.com/championswimmer/pi-subagent-manager/pull/17) fix: only open agent browser with Left while subagents are active
+
+## [0.11.1]
+
+- [#16](https://github.com/championswimmer/pi-subagent-manager/pull/16) feat: manually steer subagents from the live viewer
+
+## [0.11.0]
+
+- [#15](https://github.com/championswimmer/pi-subagent-manager/pull/15) feat: add [labs] Nerd Font icons for agent types
+
+## [0.10.0]
+
+- [#12](https://github.com/championswimmer/pi-subagent-manager/pull/12) feat: add full and minimal subagent status widget modes
+- [#13](https://github.com/championswimmer/pi-subagent-manager/pull/13) fix: render subagent inspect messages with pi Markdown
+- [#14](https://github.com/championswimmer/pi-subagent-manager/pull/14) Replace Down navigation with Left-arrow subagent browser entry
+
+## [0.9.0]
+
+- [#10](https://github.com/championswimmer/pi-subagent-manager/pull/10) feat: live agent navigation, tree badges, muted inactive agents, Ctrl+C stop all
+- [#11](https://github.com/championswimmer/pi-subagent-manager/pull/11) fix: collapse tool details in live agent viewer
+
+## [0.8.0]
+
+- [#8](https://github.com/championswimmer/pi-subagent-manager/pull/8) Reorganize documentation into focused guides
+- [#9](https://github.com/championswimmer/pi-subagent-manager/pull/9) fix: inherit main-session extension and MCP tools in subagents
+
+## [0.7.0]
+
+- [#6](https://github.com/championswimmer/pi-subagent-manager/pull/6) feat: add configurable allow/block tool filtering
+- [#7](https://github.com/championswimmer/pi-subagent-manager/pull/7) feat: add configurable agent model picking modes
+
+## [0.6.0]
+
+- [#3](https://github.com/championswimmer/pi-subagent-manager/pull/3) Add release skill documentation for pi-subagent-manager
+- [#4](https://github.com/championswimmer/pi-subagent-manager/pull/4) refactor: organize modules into ui, orch, and prefs
+- [#5](https://github.com/championswimmer/pi-subagent-manager/pull/5) fix: consolidate release skill in canonical agents location
+
+## [0.5.2]
+
+- [#2](https://github.com/championswimmer/pi-subagent-manager/pull/2) Render multiline settings descriptions
+
+## [0.5.1]
+
+- [Compare v0.5.0...v0.5.1](https://github.com/championswimmer/pi-subagent-manager/compare/v0.5.0...v0.5.1)
+
+## [0.5.0]
+
+- [Compare v0.4.0...v0.5.0](https://github.com/championswimmer/pi-subagent-manager/compare/v0.4.0...v0.5.0)
+
+## [0.4.0]
+
+- [Compare v0.3.2...v0.4.0](https://github.com/championswimmer/pi-subagent-manager/compare/v0.3.2...v0.4.0)
+
+## [0.3.2]
+
+- [Compare v0.3.1...v0.3.2](https://github.com/championswimmer/pi-subagent-manager/compare/v0.3.1...v0.3.2)
+
+## [0.3.1]
+
+- [#1](https://github.com/championswimmer/pi-subagent-manager/pull/1) test: prune redundant and over-broad tests
+
+## [0.3.0]
+
+- [Compare v0.2.0...v0.3.0](https://github.com/championswimmer/pi-subagent-manager/compare/v0.2.0...v0.3.0)
+
+## [0.2.0]
+
+- [Compare v0.1.1...v0.2.0](https://github.com/championswimmer/pi-subagent-manager/compare/v0.1.1...v0.2.0)
+
+## [0.1.1]
+
+- [Compare v0.1.1](https://github.com/championswimmer/pi-subagent-manager/commits/v0.1.1)

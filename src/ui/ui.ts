@@ -21,12 +21,7 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import {
-  AGENT_COLORS,
-  ConfigStore,
-  parseAgentType,
-  serializeAgentType,
-} from "../prefs/config.ts";
+import { AGENT_COLORS, ConfigStore, parseAgentType, serializeAgentType } from "../prefs/config.ts";
 import { editModelPreferences, MODEL_EDITOR_CANCEL } from "./model-picker.ts";
 import { editToolSelection, TOOL_EDITOR_CANCEL, type ToolEditorOptions } from "./tool-picker.ts";
 import {
@@ -40,10 +35,16 @@ import {
 } from "./dialog.ts";
 import { getModelPreferences } from "../prefs/models.ts";
 import type { LoaderStyle, WidgetMode } from "../prefs/settings.ts";
-import { AGENT_PROGRESS_INTERVAL, agentProgressIcon, isAgentLoaderGlyph } from "./agent-loader.ts";
-export { AGENT_PROGRESS_INTERVAL, agentProgressIcon } from "./agent-loader.ts";
+import { agentProgressIcon, isAgentLoaderGlyph, loaderInterval } from "./agent-loader.ts";
+export { AGENT_PROGRESS_INTERVAL, agentProgressIcon, loaderInterval } from "./agent-loader.ts";
 import { buildStatusTree, lastStarted, threadActivity, type StatusRow } from "./thread-tree.ts";
-import { THINKING_LEVELS, type AgentType, type ThreadService, type ThreadView } from "../types.ts";
+import {
+  THINKING_LEVELS,
+  type AgentType,
+  type ResolvedAgentSettings,
+  type ThreadService,
+  type ThreadView,
+} from "../types.ts";
 
 export type ThreadController = Pick<
   ThreadService,
@@ -94,6 +95,18 @@ export function agentTypeLabel(
   const progress =
     loaderIcon && isAgentLoaderGlyph(loaderIcon, nerdFontIcons) ? `${loaderIcon} ` : "";
   return `${progress}${role}${sanitizeText(type)}`;
+}
+
+/** Startup resource list: role colors are foregrounds rather than status pills. */
+export function agentStartupList(
+  agents: AgentType[],
+  theme: Pick<Theme, "fg">,
+  nerdFontIcons: boolean,
+): string {
+  const names = agents.map((agent) =>
+    theme.fg(agentColorToken(agent.color), agentTypeLabel(agent.name, agent.icon, nerdFontIcons)),
+  );
+  return `${theme.fg("warning", "[Agents]")}\n  ${names.length ? names.join(", ") : "(none)"}`;
 }
 
 export function agentTypeBadge(
@@ -423,7 +436,9 @@ export function renderAgentSummary(
         return theme.fg(color, `${progress ? `${progress} ` : ""}${counts[state]} ${state}`);
       })
       .join(theme.fg("muted", ", ")) +
-    (showBrowserHint && counts.running > 0 ? theme.fg("muted", expandHint ? " · ← expand" : " · ← browser") : "");
+    (showBrowserHint && counts.running > 0
+      ? theme.fg("muted", expandHint ? " · ← expand" : " · ← browser")
+      : "");
   const right = theme.fg("muted", `↑${formatCount(input)} ↓${formatCount(output)}`);
   return [fitLine(left, right, Math.max(0, width))];
 }
@@ -466,7 +481,7 @@ export function updateWidget(
     (tui) => {
       let timer: ReturnType<typeof setInterval> | undefined;
       if (snapshot.some(isLive)) {
-        timer = setInterval(() => tui.requestRender(), AGENT_PROGRESS_INTERVAL);
+        timer = setInterval(() => tui.requestRender(), loaderInterval(loaderStyle, nerdFontIcons));
         timer.unref();
       }
       return {
@@ -860,6 +875,7 @@ const EDIT_MENU_ACTIONS = [
   "models",
   "modelSuggestions",
   "thinkingLevel",
+  "allowedAgents",
   "tools.allow",
   "tools.block",
   "color",
@@ -885,6 +901,7 @@ const EDIT_FIELD_LABELS: Record<EditMenuAction, string> = {
   models: "Models",
   modelSuggestions: "Model suggestions",
   thinkingLevel: "Thinking level",
+  allowedAgents: "Allowed child types",
   "tools.allow": "Allowed tools",
   "tools.block": "Blocked tools",
   color: "Color",
@@ -909,6 +926,8 @@ const EDIT_FIELD_HELP: Record<EditMenuAction, string> = {
   modelSuggestions:
     "Advisory display names to help pick a model. Not provider/model pins; never selected or required. One name per line; empty clears.",
   thinkingLevel: "Reasoning effort. Default follows the parent session.",
+  allowedAgents:
+    "Child agent types this definition may spawn. One name per line, or * for all configured types. Blank means no child types.",
   "tools.allow":
     "Pick session tools with checkboxes. Under Allowed (except blocked), an unset or empty allow list allows no tools.",
   "tools.block":
@@ -1010,6 +1029,8 @@ function editMenuLabel(action: EditMenuAction, draft: AgentType): string {
       return `modelSuggestions: ${sanitizeText(modelSuggestionLabel(draft.modelSuggestions))}`;
     case "thinkingLevel":
       return `thinkingLevel: ${sanitizeText(draft.thinkingLevel ?? "Default (inherit)")}`;
+    case "allowedAgents":
+      return `allowedAgents: ${sanitizeText(draft.allowedAgents?.join(", ") ?? "None")}`;
     case "tools.allow":
       return `tools.allow: ${sanitizeText(toolListMenuValue(draft.tools?.allow))}`;
     case "tools.block":
@@ -1025,11 +1046,27 @@ function editMenuLabel(action: EditMenuAction, draft: AgentType): string {
   }
 }
 
+export interface AgentEditorOptions extends ToolEditorOptions {
+  /** The runtime resolver used by agent_types, for children of this session's root. */
+  resolveAgentSettings?: (type: AgentType) => ResolvedAgentSettings;
+}
+
+function effectiveModelLine(type: AgentType, options: AgentEditorOptions): string {
+  try {
+    const settings = options.resolveAgentSettings?.(type);
+    return settings
+      ? `Model: ${settings.model} · thinking: ${settings.thinkingLevel}`
+      : "Model: unavailable";
+  } catch {
+    return "Model: unavailable";
+  }
+}
+
 export async function editAgentTypes(
   ctx: ExtensionCommandContext,
   store: ConfigStore,
   nerdFontIcons = false,
-  toolEditor: ToolEditorOptions = { getAllTools: () => [], toolFiltering: "allowed" },
+  toolEditor: AgentEditorOptions = { getAllTools: () => [], toolFiltering: "allowed" },
 ): Promise<void> {
   if (!canOpenDialog(ctx)) return;
   await withDialogSession(ctx, (scoped) =>
@@ -1039,12 +1076,10 @@ export async function editAgentTypes(
 
 function agentSourceHelp(store: ConfigStore, name: string): string {
   const layers = store.getLayers(name);
-  const paths = layers.map((layer) =>
-    `${layer.source ?? "user"} · ${layer.filePath ?? ""}`,
-  ).join("\n");
-  return layers.length > 1
-    ? `${layers.map((layer) => layer.source).join(" → ")}\n${paths}`
-    : paths;
+  const paths = layers
+    .map((layer) => `${layer.source ?? "user"} · ${layer.filePath ?? ""}`)
+    .join("\n");
+  return layers.length > 1 ? `${layers.map((layer) => layer.source).join(" → ")}\n${paths}` : paths;
 }
 
 function agentSettingsIndicators(
@@ -1056,30 +1091,33 @@ function agentSettingsIndicators(
     const settings = store.getSettingsOverride(name, scope);
     if (!settings) return false;
     if (action === "tools.allow" || action === "tools.block") {
-      return Object.hasOwn(settings, "tools") &&
-        (settings.tools === null || Object.hasOwn(settings.tools ?? {}, action.split(".")[1]!));
+      return (
+        Object.hasOwn(settings, "tools") &&
+        (settings.tools === null || Object.hasOwn(settings.tools ?? {}, action.split(".")[1]!))
+      );
     }
     return Object.hasOwn(settings, action);
   };
   const global = hasKey("user");
   const project = hasKey("project");
   return (theme) =>
-    (global ? theme.fg("accent", "●") : " ") + " " +
-    (project ? theme.fg("warning", "●") : " ");
+    (global ? theme.fg("accent", "●") : " ") + " " + (project ? theme.fg("warning", "●") : " ");
 }
 
 function agentSettingsLegend(theme: Theme): string {
   const global = theme.fg("accent", "●");
   const project = theme.fg("warning", "●");
-  return theme.fg("muted", "Saved: ") +
-    `${global} Global · ${project} Current Project · ${global} ${project} Both`;
+  return (
+    theme.fg("muted", "Saved: ") +
+    `${global} Global · ${project} Current Project · ${global} ${project} Both`
+  );
 }
 
 async function editAgentTypesDialog(
   ctx: ExtensionCommandContext,
   store: ConfigStore,
   nerdFontIcons: boolean,
-  toolEditor: ToolEditorOptions,
+  toolEditor: AgentEditorOptions,
 ): Promise<void> {
   while (true) {
     const types = store.list();
@@ -1096,6 +1134,7 @@ async function editAgentTypesDialog(
         renderLabel: (label: string, theme: Theme) =>
           agentTypeBadge(label, type.color, theme, type.icon, nerdFontIcons),
         value: type.description,
+        valueDetail: effectiveModelLine(type, toolEditor),
         help: agentSourceHelp(store, type.name),
       })),
     ]);
@@ -1133,9 +1172,10 @@ async function editAgentTypesDialog(
           return {
             id: action,
             label: EDIT_FIELD_LABELS[action],
-            renderIndicators: editMode === "override" && original
-              ? agentSettingsIndicators(store, original.name, action)
-              : undefined,
+            renderIndicators:
+              editMode === "override" && original
+                ? agentSettingsIndicators(store, original.name, action)
+                : undefined,
             valueColor: action === "Save" && dirty ? ("warning" as const) : undefined,
             value:
               action === "Customization"
@@ -1144,7 +1184,10 @@ async function editAgentTypesDialog(
                   ? "(changes)"
                   : action === "Source"
                     ? original
-                      ? store.getLayers(original.name).map((layer) => layer.source).join(" → ")
+                      ? store
+                          .getLayers(original.name)
+                          .map((layer) => layer.source)
+                          .join(" → ")
                       : "New draft"
                     : action === "Save scope"
                       ? saveScope === "user"
@@ -1356,6 +1399,18 @@ async function editAgentTypesDialog(
           if (!value) continue;
           if (value === "Default (inherit)") delete candidate.thinkingLevel;
           else candidate.thinkingLevel = value as AgentType["thinkingLevel"];
+        } else if (field === "allowedAgents") {
+          const prefill = (candidate.allowedAgents ?? []).join("\n");
+          const value = await dialogEditor(
+            ctx,
+            "Allowed child agent types (one per line, or * for all)",
+            prefill,
+          );
+          if (value === undefined || value === prefill || value === prefill.trim()) continue;
+          candidate.allowedAgents = value
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
         } else if (field === "color") {
           const value = await selectAgentColor(ctx, candidate.color, candidate.name);
           if (value === AGENT_COLOR_CANCEL) continue;

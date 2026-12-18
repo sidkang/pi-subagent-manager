@@ -1,8 +1,12 @@
-import { CAPABILITY_PROBE_CHANNEL, respondDiagnosticCapability, diagnosticAgentText } from "./orch/diagnostics.ts";
+import {
+  CAPABILITY_PROBE_CHANNEL,
+  respondDiagnosticCapability,
+  diagnosticAgentText,
+} from "./orch/diagnostics.ts";
 import { randomUUID } from "node:crypto";
 import { buildSessionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { fuzzyFilter } from "@earendil-works/pi-tui";
+import { fuzzyFilter, Text } from "@earendil-works/pi-tui";
 import { ConfigStore } from "./prefs/config.ts";
 import {
   IMPORT_REQUEST_PREFIX,
@@ -10,11 +14,14 @@ import {
   offerAgentImport,
 } from "./prefs/agent-import.ts";
 import { ThreadManager } from "./orch/manager.ts";
+import { inheritedContextEntries } from "./orch/context-entries.ts";
+import { HISTORY_ENTRY, readHistory } from "./orch/history.ts";
 import { loadManagerSettings } from "./prefs/settings.ts";
 import { configureAgents } from "./ui/settings-ui.ts";
 import { AgentNavigationController } from "./ui/status-ui.ts";
+import { threadEvictionNotice } from "./ui/eviction-notice.ts";
 import { AgentNavigationEditor } from "./ui/agent-navigation-editor.ts";
-import { createDriverFactory } from "./orch/runtime.ts";
+import { createDriverFactory, toolArgumentSnippet } from "./orch/runtime.ts";
 import {
   createHousekeepingCompleter,
   HousekeepingSummarizer,
@@ -24,18 +31,20 @@ import { createInheritedToolSource } from "./orch/inherited-tools.ts";
 import { subagentPrompt } from "./orch/prompt.ts";
 import { ChecklistMetaMirror, checklistStatus } from "./orch/checklist-integration.ts";
 import { agentTools } from "./orch/tools.ts";
-import { editAgentTypes, updateWidget } from "./ui/ui.ts";
+import { agentStartupList, editAgentTypes, updateWidget } from "./ui/ui.ts";
 import { canOpenDialog, dialogMenu } from "./ui/dialog.ts";
-import type { ThreadEvent, ThreadView } from "./types.ts";
+import type { ThreadActivity, ThreadEvent, ThreadView } from "./types.ts";
 import { COST_ENTRY, CostLedger } from "./orch/cost-ledger.ts";
-import {
-  REGISTRY_V2,
-  diffRegistry,
-  foldRegistry,
-  type RegistryState,
-} from "./orch/registry.ts";
+import { readRegistry, RegistryWriter } from "./orch/registry.ts";
 import { CostFooterController } from "./ui/cost-footer.ts";
+import {
+  ModelFailureFallthroughHandoff,
+  ModelFailureFallthroughState,
+} from "./orch/model-failure-fallthrough.ts";
 
+const modelFailureFallthroughHandoff = new ModelFailureFallthroughHandoff();
+
+const STARTUP_AGENTS_ENTRY = "pi-subagent:startup-agents:v1";
 const ROOT_MAILBOX_ENTRY = "pi-subagent:root-mailbox:v1";
 const ROOT_SUMMARY_MESSAGE = "pi-subagent:final-recap";
 const ROOT_WAKE_MESSAGE = "pi-subagent:wake";
@@ -54,7 +63,14 @@ export default function piSubagent(pi: ExtensionAPI): void {
     if (capabilityActive && limits.subagentMode !== "off") respondDiagnosticCapability(payload);
   });
   let context: ExtensionContext | undefined;
+  let startupAgents:
+    { id: string; agents: ReturnType<ConfigStore["list"]>; icons: boolean } | undefined;
+  pi.registerEntryRenderer<{ id: string }>(STARTUP_AGENTS_ENTRY, (entry, _options, theme) => {
+    if (!startupAgents || entry.data?.id !== startupAgents.id) return undefined;
+    return new Text(agentStartupList(startupAgents.agents, theme, startupAgents.icons), 0, 0);
+  });
   const inheritedTools = createInheritedToolSource(pi);
+  let modelFailureFallthroughState = new ModelFailureFallthroughState();
   let store = new ConfigStore({
     cwd: process.cwd(),
     agentDir: getAgentDir(),
@@ -84,7 +100,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
   const housekeeping = new HousekeepingSummarizer({
     isEnabled: () =>
       limits.subagentMode !== "off" &&
-      limits.housekeepingEnabled &&
+      (limits.housekeepingEnabled || limits.forkHistorySummaries) &&
       limits.housekeepingModel !== "" &&
       context !== undefined &&
       resolveHousekeepingModel(context, limits.housekeepingModel) !== undefined,
@@ -92,8 +108,20 @@ export default function piSubagent(pi: ExtensionAPI): void {
       () => context,
       () => limits.housekeepingModel,
       refreshCostFooter,
+      () => limits.housekeepingThinkingLevel,
     ),
-    apply: (path, run, summary) => manager?.setSummary(path, run, summary) ?? false,
+    apply: (path, run, summary, activity) => {
+      if (path !== "/root") return manager?.setSummary(path, run, summary, activity) ?? false;
+      if (!limits.forkHistorySummaries || !rootActive || run !== rootRun || !context) return false;
+      const branch = context.sessionManager.getBranch();
+      if (activity.anchor != null && !branch.some((entry) => entry.id === activity.anchor))
+        return false;
+      const history = readHistory(branch);
+      const previous = history.observations.at(-1);
+      if (previous?.path === path && previous.run === run && previous.text === summary) return true;
+      pi.appendEntry(HISTORY_ENTRY, { path, run, at: activity.at ?? Date.now(), text: summary });
+      return true;
+    },
     clear: (path, run) => void manager?.clearSummary(path, run),
     onFailure: (message) =>
       context?.ui.notify(
@@ -104,7 +132,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
   let housekeepingKey = "";
   /** Settings changed: drop in-flight work and stale summaries so the new choice starts clean. */
   const syncHousekeeping = () => {
-    const key = `${limits.subagentMode === "off"}|${limits.housekeepingEnabled}|${limits.housekeepingModel}`;
+    const key = `${limits.subagentMode === "off"}|${limits.housekeepingEnabled}|${limits.forkHistorySummaries}|${limits.housekeepingModel}|${limits.housekeepingThinkingLevel}`;
     if (key === housekeepingKey) return;
     housekeepingKey = key;
     housekeeping.cancelAll();
@@ -122,9 +150,29 @@ export default function piSubagent(pi: ExtensionAPI): void {
     return loaded.diagnostics;
   };
   const checklistMirror = new ChecklistMetaMirror(() => getAgentDir());
-  const currentChecklistStatus = (ctx: ExtensionContext) => checklistStatus(pi, checklistMirror, ctx);
+  const currentChecklistStatus = (ctx: ExtensionContext) =>
+    checklistStatus(pi, checklistMirror, ctx);
   let generation = 0;
   let rootTurnEnded = false;
+  let rootActive = false;
+  let rootRun = 0;
+  let rootTask = "Main Pi session";
+  let rootActivity: string[] = [];
+  const recordRootActivity = (ctx: ExtensionContext, line: string) => {
+    if (!rootActive || !limits.forkHistorySummaries) return;
+    rootActivity.push(line.slice(0, 600));
+    if (rootActivity.length > 12) rootActivity.shift();
+    const activity: ThreadActivity = {
+      path: "/root",
+      type: "main",
+      task: rootTask,
+      run: rootRun,
+      recent: [...rootActivity],
+      anchor: ctx.sessionManager.getLeafId(),
+      at: Date.now(),
+    };
+    housekeeping.notify(activity);
+  };
   const hiddenWidgetThreads = new Set<string>();
   let widgetCollapsed = false;
   let rootTurnRunning = false;
@@ -237,12 +285,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
     };
     ctx.ui.setEditorComponent(navigationEditorFactory);
   };
-  // Registry state of the current branch as last written or read. Patches are relative to it.
-  let registryBaseline: RegistryState | undefined;
-  // Id of the newest registry entry we know sits on the current branch.
-  let registryEntryId: string | undefined;
-  // Set when the branch holds a registry we cannot interpret: writing would hide the damage.
-  let registryFailure: string | undefined;
+  const registryWriter = new RegistryWriter((customType, data) => pi.appendEntry(customType, data));
   let migrationRequested = false;
   let importInProgress = false;
   const importAgents = async (ctx: ExtensionContext, firstRun: boolean) => {
@@ -285,76 +328,9 @@ export default function piSubagent(pi: ExtensionAPI): void {
     if (!context) throw new Error("No active Pi session");
     return context;
   };
-  const loadRegistry = (ctx: ExtensionContext): RegistryState | undefined => {
-    const branch = ctx.sessionManager.getBranch();
-    registryFailure = undefined;
-    registryEntryId = undefined;
-    try {
-      registryBaseline = foldRegistry(branch);
-    } catch (error) {
-      registryBaseline = undefined;
-      registryFailure = error instanceof Error ? error.message : String(error);
-      if (limits.subagentMode !== "off")
-        ctx.ui.notify(
-          `Subagent registry is unreadable; further changes are not saved. ${registryFailure}`,
-          "error",
-        );
-      return undefined;
-    }
-    for (let i = branch.length - 1; i >= 0; i--) {
-      const entry = branch[i]!;
-      if (entry.type === "custom" && entry.customType?.startsWith("pi-subagent:registry:")) {
-        registryEntryId = entry.id;
-        break;
-      }
-    }
-    return registryBaseline;
-  };
-  /** Newest registry entry on the active branch, found without materializing the branch. */
-  const nearestRegistryId = (ctx: ExtensionContext) => {
-    const sessions = ctx.sessionManager;
-    for (let entry = sessions.getLeafEntry(); entry; ) {
-      if (entry.type === "custom" && entry.customType?.startsWith("pi-subagent:registry:"))
-        return entry.id;
-      entry = entry.parentId ? sessions.getEntry(entry.parentId) : undefined;
-    }
-    return undefined;
-  };
   const persist = () => {
-    if (!manager || registryFailure) return;
-    const ctx = requireContext();
-    // A navigation can move the branch under us; patches must extend the branch they land on.
-    if (nearestRegistryId(ctx) !== registryEntryId) {
-      loadRegistry(ctx);
-      if (registryFailure) return;
-    }
-    const next: RegistryState = {
-      rootSessionId: ctx.sessionManager.getSessionId(),
-      threads: manager.savedForPersist(),
-    };
-    let data;
-    try {
-      data = diffRegistry(registryBaseline, next);
-    } catch (error) {
-      registryFailure = error instanceof Error ? error.message : String(error);
-      ctx.ui.notify(`Subagent registry could not be saved: ${registryFailure}`, "error");
-      return;
-    }
-    if (!data) return;
-    try {
-      pi.appendEntry(REGISTRY_V2, data);
-      registryBaseline = next;
-      registryEntryId = ctx.sessionManager.getLeafId() ?? undefined;
-    } catch (error) {
-      // The SDK may already have advanced its in-memory leaf past a failed write; do not retry
-      // or treat the entry as saved. Stop registry writes until the branch is re-attached.
-      registryFailure = error instanceof Error ? error.message : String(error);
-      if (limits.subagentMode !== "off")
-        ctx.ui.notify(
-          `Subagent registry could not be written (${registryFailure}). Registry saving is stopped: stop this session and check disk space and permissions.`,
-          "error",
-        );
-    }
+    if (!manager) return;
+    registryWriter.write(requireContext().sessionManager.getSessionId(), manager.saved());
   };
   const warnDelivery = (error: unknown) => {
     if (limits.subagentMode === "off") return;
@@ -435,7 +411,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
     // compacting, which does not necessarily produce an agent_settled event.
     if (
       !wakeRequested &&
-      !(limits.finalRecap && (manager?.outstandingAsync() ?? 0) === 0 && pendingSummaries(ctx).length > 0) &&
+      !((manager?.outstandingAsync() ?? 0) === 0 && pendingSummaries(ctx).length > 0) &&
       !pendingRootNotifications(ctx).some((notification) => notification.trigger === true)
     )
       return;
@@ -459,10 +435,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
           return;
         }
         drainRootMailbox(ctx);
-        const notifications =
-          limits.finalRecap && (manager?.outstandingAsync() ?? 0) === 0
-            ? pendingSummaries(ctx)
-            : [];
+        const notifications = (manager?.outstandingAsync() ?? 0) === 0 ? pendingSummaries(ctx) : [];
         if (!notifications.length && !wakeRequested) return;
         const wasWakeRequested = wakeRequested;
         wakeRequested = false;
@@ -544,10 +517,10 @@ export default function piSubagent(pi: ExtensionAPI): void {
     try {
       if (event.recipient === "/root") {
         const recap =
-          limits.finalRecap &&
           !suspendingSummaries &&
           event.kind === "settled" &&
           event.async &&
+          event.recipient === "/root" &&
           ["completed", "failed", "stopped"].includes(thread.state);
         const notification: RootNotification = {
           rootSessionId: requireContext().sessionManager.getSessionId(),
@@ -555,10 +528,11 @@ export default function piSubagent(pi: ExtensionAPI): void {
           // Foreground results already handled by a busy main thread do not need
           // another turn. Completions during a summary do need a follow-up summary.
           finalRecap: recap,
-          // Recap mode defers the turn until every outstanding async agent has reported.
+          // Completion batching defers the turn until every outstanding async agent has reported.
           trigger:
             !suspendingSummaries &&
-            (event.kind === "timeout" || (event.kind === "settled" && event.async && !recap)),
+            (event.kind === "timeout" ||
+              (event.kind === "settled" && (event.wakeParent || (event.async && !recap)))),
           details: {
             mailboxId: randomUUID(),
             path: thread.path,
@@ -569,14 +543,28 @@ export default function piSubagent(pi: ExtensionAPI): void {
         // The eventual transcript message carries its ID for branch-local recovery.
         pi.appendEntry(ROOT_MAILBOX_ENTRY, notification);
         restoreRootMailbox(requireContext());
-      } else {
-        void requireManager().deliver(event.recipient, message).catch(warnDelivery);
-        // Global outstandingAsync includes nested descendants, so their last
-        // settlement must unblock a root batch even when its parent has finished.
-        if (event.kind === "settled") restoreRootMailbox(requireContext());
       }
     } catch (error) {
       warnDelivery(error);
+    }
+    if (event.recipient !== "/root") {
+      try {
+        void requireManager()
+          .deliver(
+            event.recipient,
+            message,
+            !suspendingSummaries &&
+              limits.subagentMode !== "off" &&
+              event.kind === "settled" &&
+              event.wakeParent === true,
+          )
+          .catch(warnDelivery);
+        // Global outstandingAsync includes nested descendants, so their last
+        // settlement must unblock a root batch even when its parent has finished.
+        if (event.kind === "settled") restoreRootMailbox(requireContext());
+      } catch (error) {
+        warnDelivery(error);
+      }
     }
   };
 
@@ -587,15 +575,23 @@ export default function piSubagent(pi: ExtensionAPI): void {
       () => limits.toolFiltering,
       () => inheritedTools.snapshot(),
       () => limits.subagentExtensions,
+      () => {
+        const settings = pi.getSettings();
+        return {
+          shellCommandPrefix: settings.shellCommandPrefix,
+          shellPath: settings.shellPath,
+        };
+      },
+      () => limits.modelFailureFallthrough,
+      modelFailureFallthroughState,
     );
   let driverFactory = makeDriverFactory();
   const toolsFor = (path: string) =>
     agentTools(
       requireManager,
       path,
-      () => store.list(),
+      () => requireManager().allowedTypes(path, store.list()),
       (type) => driverFactory.resolveAgentSettings(type, path),
-      () => limits.modelSelection,
     );
   const rootTools = toolsFor("/root");
   let toolsEnabled: boolean | undefined;
@@ -632,6 +628,10 @@ export default function piSubagent(pi: ExtensionAPI): void {
       );
   };
   pi.on("agent_start", async (_event, ctx) => {
+    rootActive = true;
+    rootRun++;
+    rootActivity = [];
+    recordRootActivity(ctx, `User: ${rootTask}`);
     // A new task must not resurrect the previous task's settled agents. Automatic
     // final-recap turns still belong to that task and keep its results visible.
     if (manager && !rootTurnRunning) {
@@ -644,6 +644,8 @@ export default function piSubagent(pi: ExtensionAPI): void {
     if (manager) refreshWidget(ctx);
   });
   pi.on("agent_end", async (_event, ctx) => {
+    rootActive = false;
+    housekeeping.settle("/root");
     rootTurnEnded = true;
     if (manager) refreshWidget(ctx);
     refreshCostFooter(ctx);
@@ -652,12 +654,50 @@ export default function piSubagent(pi: ExtensionAPI): void {
     store.reload();
     if (store.diagnostics.length) context?.ui.notify(store.diagnostics.join("\n"), "warning");
   });
+
+  // The footer normally refreshes when subagents report metrics or when a root turn ends.
+  // Without any subagents running there are no metric events, so refresh on main-session
+  // turn boundaries to keep the ongoing total accurate.
+  pi.on("message_end", async (event, ctx) => {
+    if (event.message.role === "user") {
+      const content = event.message.content;
+      const text =
+        typeof content === "string"
+          ? content
+          : content
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join(" ");
+      if (text.trim()) recordRootActivity(ctx, `User: ${text}`);
+    } else if (event.message.role === "assistant") {
+      const text = event.message.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join(" ");
+      if (text.trim()) recordRootActivity(ctx, `Assistant: ${text}`);
+    }
+    refreshCostFooter(ctx);
+  });
+  pi.on("tool_execution_start", async (event, ctx) => {
+    const detail = toolArgumentSnippet(event.args);
+    recordRootActivity(ctx, `Tool: ${event.toolName}${detail ? ` ${detail}` : ""}`);
+  });
+  pi.on("tool_execution_end", async (event, ctx) => {
+    recordRootActivity(ctx, `Tool ${event.toolName}: ${event.isError ? "failed" : "finished"}`);
+    refreshCostFooter(ctx);
+  });
   syncTools();
   pi.on("before_agent_start", async (event, ctx) => {
+    rootTask =
+      (typeof event.prompt === "string" &&
+        event.prompt.replace(/\s+/g, " ").trim().slice(0, 500)) ||
+      "Main Pi session";
     // Re-verify on every turn: the Labs opt-in AND live checklist eligibility must both hold.
     const prompt = subagentPrompt(
       limits,
-      limits.checklistIntegration && limits.subagentMode !== "off" && currentChecklistStatus(ctx).eligible,
+      limits.checklistIntegration &&
+        limits.subagentMode !== "off" &&
+        currentChecklistStatus(ctx).eligible,
     );
     if (!prompt) return;
     if (
@@ -683,6 +723,9 @@ export default function piSubagent(pi: ExtensionAPI): void {
   ) => {
     cancelSummary();
     housekeeping.cancelAll();
+    rootActive = false;
+    rootTask = "Main Pi session";
+    rootActivity = [];
     const token = ++generation;
     closeNavigation(installEditor);
     navigation = new AgentNavigationController(returnToWidget);
@@ -705,14 +748,17 @@ export default function piSubagent(pi: ExtensionAPI): void {
       agentDir: getAgentDir(),
       includeProject: ctx.isProjectTrusted(),
     });
+    registryWriter.reset();
     const settingsDiagnostics = loadLimits(ctx);
     syncTools();
     driverFactory = makeDriverFactory();
     const instance = new ThreadManager({
       ...limits,
-      getModelSelection: () => limits.modelSelection,
       createDriver: driverFactory,
       rootSnapshot: () => buildSessionContext(requireContext().sessionManager.getBranch()).messages,
+      rootContextEntries: () =>
+        inheritedContextEntries(requireContext().sessionManager.getBranch()),
+      rootHistory: () => readHistory(requireContext().sessionManager.getBranch()),
       getType: (name) => store.get(name),
       toolsFor,
       onEventError: (error, event) => {
@@ -721,6 +767,9 @@ export default function piSubagent(pi: ExtensionAPI): void {
       },
       onActivity: (activity) => {
         if (token === generation) housekeeping.notify(activity);
+      },
+      onThreadsEvicted: (eviction) => {
+        if (token === generation) context?.ui.notify(threadEvictionNotice(eviction), "info");
       },
       onEvent: (event) => {
         if (token !== generation) return;
@@ -734,24 +783,24 @@ export default function piSubagent(pi: ExtensionAPI): void {
         refreshWidget(requireContext());
         if (event.kind !== "metrics") persist();
         if (event.kind === "settled") rollupCost(event.thread);
-        else refreshCostFooter(requireContext());
+        else {
+          costLedger.track(event.thread);
+          refreshCostFooter(requireContext());
+        }
         delivery(event);
       },
     });
     manager = instance;
     if (installEditor) installNavigationEditor(ctx, seedHistory);
-    const saved = loadRegistry(ctx);
-    if (saved) {
-      try {
-        // Forked parents own a new registry; they must not share writable child transcripts.
-        if (saved.rootSessionId === ctx.sessionManager.getSessionId())
-          instance.restore(saved.threads);
-        else persist();
-      } catch (error) {
-        registryFailure = error instanceof Error ? error.message : String(error);
-        if (limits.subagentMode !== "off")
-          ctx.ui.notify(`Could not restore subagent registry: ${String(error)}`, "error");
-      }
+    try {
+      const saved = readRegistry(ctx.sessionManager.getBranch());
+      // Forked parents own a new registry; they must not share writable child transcripts.
+      if (saved?.rootSessionId === ctx.sessionManager.getSessionId())
+        instance.restore(saved.threads);
+      else if (saved) persist();
+    } catch (error) {
+      if (limits.subagentMode !== "off")
+        ctx.ui.notify(`Could not restore subagent registry: ${String(error)}`, "error");
     }
     // Recover a persisted settlement whose ledger append was interrupted, including runs paused on reload.
     for (const saved of instance.saved()) rollupCost({ ...saved.view, updatedAt: Date.now() });
@@ -763,10 +812,28 @@ export default function piSubagent(pi: ExtensionAPI): void {
   };
   pi.on("session_start", async (event, ctx) => {
     capabilityActive = true;
+    startupAgents = undefined;
+    if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
+      const restoredState = modelFailureFallthroughHandoff.take(
+        event.reason,
+        event.previousSessionFile,
+        ctx.sessionManager.getSessionFile(),
+      );
+      modelFailureFallthroughState = restoredState ?? new ModelFailureFallthroughState();
+    }
     await attachSession(ctx, true, event.reason !== "startup");
-    if (limits.subagentMode !== "off") await importAgents(ctx, true);
+    if (limits.subagentMode !== "off") {
+      await importAgents(ctx, true);
+      if (event.reason === "startup" && ctx.hasUI && ctx.mode === "tui") {
+        startupAgents = { id: randomUUID(), agents: store.list(), icons: limits.nerdFontIcons };
+        pi.appendEntry(STARTUP_AGENTS_ENTRY, { id: startupAgents.id });
+      }
+    }
   });
-  pi.on("session_tree", async (_event, ctx) => attachSession(ctx));
+  pi.on("session_tree", async (_event, ctx) => {
+    startupAgents = undefined;
+    await attachSession(ctx);
+  });
   const stopWorkingThreads = async () => {
     cancelSummary();
     closeNavigation();
@@ -786,7 +853,14 @@ export default function piSubagent(pi: ExtensionAPI): void {
   pi.on("session_before_tree", stopWorkingThreads);
   pi.on("session_before_switch", stopWorkingThreads);
   pi.on("session_before_fork", stopWorkingThreads);
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
+    if (event.reason === "new" || event.reason === "resume" || event.reason === "fork")
+      modelFailureFallthroughHandoff.offer(
+        event.reason,
+        context?.sessionManager.getSessionFile(),
+        event.targetSessionFile,
+        modelFailureFallthroughState,
+      );
     capabilityActive = false;
     cancelSummary();
     housekeeping.cancelAll();
@@ -794,6 +868,8 @@ export default function piSubagent(pi: ExtensionAPI): void {
     closeNavigation(true);
     await manager?.shutdown();
     costFooter.clear();
+    // A clean close leaves an exact checkpoint for releases that cannot read deltas.
+    registryWriter.reset();
     persist();
     if (context?.hasUI) context.ui.setWidget("pi-subagent", undefined);
     manager = undefined;
@@ -895,6 +971,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
         await editAgentTypes(ctx, store, limits.nerdFontIcons, {
           getAllTools: () => pi.getAllTools(),
           toolFiltering: limits.toolFiltering,
+          resolveAgentSettings: (type) => driverFactory.resolveAgentSettings(type, "/root"),
         });
         store.reload();
       } else if (command === "reload") {
@@ -917,6 +994,7 @@ export default function piSubagent(pi: ExtensionAPI): void {
           agentDir: getAgentDir(),
           getAllTools: () => pi.getAllTools(),
           checklistStatus: () => currentChecklistStatus(ctx),
+          resolveAgentSettings: (type) => driverFactory.resolveAgentSettings(type, "/root"),
           apply: () => {
             const diagnostics = loadLimits(ctx);
             requireManager().setLimits(limits);

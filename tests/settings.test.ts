@@ -23,6 +23,7 @@ import {
   saveManagerSettings,
   SUBAGENT_MODES,
   MODEL_SELECTION_MODES,
+  THREAD_LIMIT_POLICIES,
   TOOL_FILTERING_MODES,
   WIDGET_MODES,
   type ModelSelectionMode,
@@ -67,11 +68,31 @@ const settings = (
   maxThreads: number,
   modelSelection: ModelSelectionMode = "pick-first-scoped",
   subagentMode: SubagentMode = "opportunistic",
-  toolFiltering: ToolFilteringMode = "allowed",
+  toolFiltering: ToolFilteringMode = DEFAULTS.toolFiltering,
   widgetMode: WidgetMode = "full",
   nerdFontIcons = false,
-  finalRecap = false,
-) => ({ maxLevels, maxConcurrent, maxThreads, modelSelection, subagentMode, toolFiltering, widgetMode, costDisplay: "pi-footer-status", costValue: "subagents", costIcon: "money", nerdFontIcons, loaderStyle: "circle", finalRecap, subagentExtensions: false, checklistIntegration: false, housekeepingEnabled: false, housekeepingModel: "" });
+) => ({
+  maxLevels,
+  maxConcurrent,
+  maxThreads,
+  modelSelection,
+  subagentMode,
+  toolFiltering,
+  widgetMode,
+  costDisplay: "pi-footer-status",
+  costValue: "subagents",
+  costIcon: "money",
+  nerdFontIcons,
+  loaderStyle: "circle",
+  subagentExtensions: "defaults",
+  checklistIntegration: false,
+  modelFailureFallthrough: false,
+  housekeepingEnabled: false,
+  forkHistorySummaries: false,
+  housekeepingModel: "",
+  housekeepingThinkingLevel: "low",
+  threadLimitPolicy: "reap",
+});
 
 const escape = (path: string) => new RegExp(path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
 
@@ -96,20 +117,23 @@ test("missing files return a fresh copy of defaults without diagnostics", (t) =>
       maxLevels: 3,
       maxConcurrent: 16,
       maxThreads: 64,
+      threadLimitPolicy: "reap",
       modelSelection: "pick-first-scoped",
       subagentMode: "opportunistic",
-      toolFiltering: "allowed",
+      toolFiltering: "all-except-blocked",
       widgetMode: "full",
       costDisplay: "pi-footer-status",
       costValue: "subagents",
       costIcon: "money",
       nerdFontIcons: false,
       loaderStyle: "circle",
-      finalRecap: false,
-      subagentExtensions: false,
+      subagentExtensions: "defaults",
       checklistIntegration: false,
+      modelFailureFallthrough: false,
       housekeepingEnabled: false,
+      forkHistorySummaries: false,
       housekeepingModel: "",
+      housekeepingThinkingLevel: "low",
     },
     diagnostics: [],
   });
@@ -160,10 +184,12 @@ test("invalid layer content is rejected with a diagnostic naming the file", (t) 
     ['{"maxLevels":33}', /maxLevels must be <= 32/],
     ['{"scopedModelFiltering":"true"}', /scopedModelFiltering must be a boolean/],
     ['{"scopedModelFiltering":0}', /scopedModelFiltering must be a boolean/],
-    ...["automatic", "Pick First (scoped)", true, null, 1, [], {}].map((modelSelection): [string, RegExp] => [
-      JSON.stringify({ modelSelection }),
-      /modelSelection must be pick-first-available, pick-first-scoped or use-current/,
-    ]),
+    ...["automatic", "Pick First (scoped)", true, null, 1, [], {}].map(
+      (modelSelection): [string, RegExp] => [
+        JSON.stringify({ modelSelection }),
+        /modelSelection must be pick-first-available, pick-first-scoped or use-current/,
+      ],
+    ),
     ['{"subagentMode":"automatic"}', /subagentMode must be off, opportunistic or orchestration/],
     ['{"subagentMode":"Off"}', /subagentMode must be off, opportunistic or orchestration/],
     ['{"subagentMode":false}', /subagentMode must be off, opportunistic or orchestration/],
@@ -176,6 +202,12 @@ test("invalid layer content is rejected with a diagnostic naming the file", (t) 
       JSON.stringify({ widgetMode }),
       /widgetMode must be full or minimal/,
     ]),
+    ...["error", "evict", "Reap", true, null, 1, [], {}].map(
+      (threadLimitPolicy): [string, RegExp] => [
+        JSON.stringify({ threadLimitPolicy }),
+        /threadLimitPolicy must be reap or rotate/,
+      ],
+    ),
     ['{"maxLevels":2,"extra":1}', /Unknown settings key: extra/],
   ];
   for (const [content, pattern] of cases) {
@@ -200,7 +232,11 @@ test("an invalid layer is ignored atomically while other layers still apply", (t
   writeJson(f.globalFile, { maxLevels: 5, modelSelection: "pick-first-available" });
   writeJson(f.projectFile, { maxLevels: 2, scopedModelFiltering: "no" });
   result = load(f);
-  assert.deepEqual(result.settings, { ...DEFAULTS, maxLevels: 5, modelSelection: "pick-first-available" });
+  assert.deepEqual(result.settings, {
+    ...DEFAULTS,
+    maxLevels: 5,
+    modelSelection: "pick-first-available",
+  });
   assert.equal(result.diagnostics.length, 1);
   assert.match(result.diagnostics[0], escape(f.projectFile));
 
@@ -218,7 +254,10 @@ test("all subagent modes save and load with trusted-project precedence", (t) => 
     assert.equal(JSON.parse(readFileSync(f.globalFile, "utf8")).subagentMode, mode);
     for (const projectMode of SUBAGENT_MODES) {
       writeJson(f.projectFile, { subagentMode: projectMode });
-      assert.deepEqual(load(f), { settings: { ...user, subagentMode: projectMode }, diagnostics: [] });
+      assert.deepEqual(load(f), {
+        settings: { ...user, subagentMode: projectMode },
+        diagnostics: [],
+      });
       assert.equal(load(f, false).settings.subagentMode, mode);
     }
   }
@@ -346,20 +385,23 @@ test("save writes canonical 0600 files, creates owned directories, and reloads w
 
   const reordered = {
     widgetMode: "full",
-      costDisplay: "pi-footer-status",
-      costValue: "subagents",
-      costIcon: "money",
+    costDisplay: "pi-footer-status",
+    costValue: "subagents",
+    costIcon: "money",
     nerdFontIcons: false,
     loaderStyle: "circle",
-    finalRecap: false,
-    subagentExtensions: false,
+    subagentExtensions: "defaults",
     checklistIntegration: false,
+    modelFailureFallthrough: false,
     housekeepingEnabled: false,
+    forkHistorySummaries: false,
     housekeepingModel: "",
+    housekeepingThinkingLevel: "low",
     subagentMode: "opportunistic",
-    toolFiltering: "allowed",
+    toolFiltering: DEFAULTS.toolFiltering,
     modelSelection: "pick-first-scoped",
     maxThreads: 9,
+    threadLimitPolicy: "reap",
     maxLevels: 3,
     maxConcurrent: 11,
   };
@@ -396,14 +438,13 @@ test("invalid save input never creates or mutates files", (t) => {
       /maxThreads must be a positive safe integer/,
     ],
     [{ maxLevels: 1, maxConcurrent: 1, maxThreads: 1 }, /modelSelection must be/],
-    [
-      { ...settings(1, 1, 1), modelSelection: "invalid" },
-      /modelSelection must be/,
-    ],
-    ...["automatic", "Pick First (scoped)", true, null, 1, [], {}].map((modelSelection): [unknown, RegExp] => [
-      { ...settings(1, 1, 1), modelSelection },
-      /modelSelection must be pick-first-available, pick-first-scoped or use-current/,
-    ]),
+    [{ ...settings(1, 1, 1), modelSelection: "invalid" }, /modelSelection must be/],
+    ...["automatic", "Pick First (scoped)", true, null, 1, [], {}].map(
+      (modelSelection): [unknown, RegExp] => [
+        { ...settings(1, 1, 1), modelSelection },
+        /modelSelection must be pick-first-available, pick-first-scoped or use-current/,
+      ],
+    ),
     [
       { ...settings(1, 1, 1), subagentMode: "automatic" },
       /subagentMode must be off, opportunistic or orchestration/,
@@ -431,6 +472,16 @@ test("invalid save input never creates or mutates files", (t) => {
       /widgetMode must be full or minimal/,
     ]),
     [{ ...settings(1, 1, 1), widgetMode: undefined }, /widgetMode must be full or minimal/],
+    ...["error", "evict", "Rotate", false, null, 1, [], {}].map(
+      (threadLimitPolicy): [unknown, RegExp] => [
+        { ...settings(1, 1, 1), threadLimitPolicy },
+        /threadLimitPolicy must be reap or rotate/,
+      ],
+    ),
+    [
+      { ...settings(1, 1, 1), threadLimitPolicy: undefined },
+      /threadLimitPolicy must be reap or rotate/,
+    ],
     [{ ...settings(1, 1, 1), extra: 1 }, /Unknown settings key: extra/],
     [null, /must be a JSON object/],
     [[], /must be a JSON object/],
@@ -494,7 +545,10 @@ test("all model selection modes save and load with trusted-project precedence", 
     assert.equal(Object.hasOwn(stored, "scopedModelFiltering"), false);
     for (const projectMode of MODEL_SELECTION_MODES) {
       writeJson(f.projectFile, { modelSelection: projectMode });
-      assert.deepEqual(load(f), { settings: { ...user, modelSelection: projectMode }, diagnostics: [] });
+      assert.deepEqual(load(f), {
+        settings: { ...user, modelSelection: projectMode },
+        diagnostics: [],
+      });
       assert.equal(load(f, false).settings.modelSelection, mode);
     }
   }
@@ -502,10 +556,16 @@ test("all model selection modes save and load with trusted-project precedence", 
 
 test("legacy filtering migrates per layer; explicit model selection wins and saves canonically", (t) => {
   const f = fixture(t);
-  for (const [legacy, mode] of [[true, "pick-first-scoped"], [false, "pick-first-available"]] as const) {
+  for (const [legacy, mode] of [
+    [true, "pick-first-scoped"],
+    [false, "pick-first-available"],
+  ] as const) {
     writeJson(f.globalFile, { scopedModelFiltering: legacy });
     const migrated = load(f, false);
-    assert.deepEqual(migrated, { settings: { ...DEFAULTS, modelSelection: mode }, diagnostics: [] });
+    assert.deepEqual(migrated, {
+      settings: { ...DEFAULTS, modelSelection: mode },
+      diagnostics: [],
+    });
     save(f, "user", migrated.settings);
     const stored = JSON.parse(readFileSync(f.globalFile, "utf8"));
     assert.equal(stored.modelSelection, mode);
@@ -532,7 +592,10 @@ test("invalid model selection rejects its entire layer and does not fall back to
   assert.deepEqual(result.settings, { ...DEFAULTS, modelSelection: "use-current", maxLevels: 5 });
   assert.equal(result.diagnostics.length, 1);
   assert.match(result.diagnostics[0], escape(f.projectFile));
-  assert.match(result.diagnostics[0], /modelSelection must be pick-first-available, pick-first-scoped or use-current/);
+  assert.match(
+    result.diagnostics[0],
+    /modelSelection must be pick-first-available, pick-first-scoped or use-current/,
+  );
 });
 
 test("both widget modes save and load with trusted-project precedence", (t) => {
@@ -565,41 +628,41 @@ test("legacy settings without widgetMode keep full mode; invalid mode ignores it
   assert.match(result.diagnostics[0], /widgetMode must be full or minimal/);
 });
 
-test("Final Recap defaults off, layers by key, and saves in both scopes", (t) => {
+test("thread limit policies default to reap and save and load with project precedence", (t) => {
   const f = fixture(t);
-  assert.equal(load(f).settings.finalRecap, false);
-  writeJson(f.globalFile, { maxLevels: 5 });
-  assert.equal(load(f).settings.finalRecap, false, "legacy files keep the default");
-  save(f, "user", { ...DEFAULTS, finalRecap: true, nerdFontIcons: true });
-  assert.equal(JSON.parse(readFileSync(f.globalFile, "utf8")).finalRecap, true);
-  writeJson(f.projectFile, { maxLevels: 4 });
-  assert.equal(load(f).settings.finalRecap, true, "missing project key inherits global");
-  writeJson(f.projectFile, { finalRecap: false });
-  assert.deepEqual(load(f), { settings: { ...DEFAULTS, nerdFontIcons: true }, diagnostics: [] });
-  assert.equal(load(f, false).settings.finalRecap, true, "untrusted project does not override global");
-  save(f, "project", { ...DEFAULTS, finalRecap: true });
-  assert.equal(JSON.parse(readFileSync(f.projectFile, "utf8")).finalRecap, true);
-  assert.equal(load(f).settings.finalRecap, true);
-  save(f, "project", { ...DEFAULTS, finalRecap: false });
-  assert.equal(load(f).settings.finalRecap, false);
+  assert.deepEqual(THREAD_LIMIT_POLICIES, ["reap", "rotate"]);
+  assert.equal(DEFAULTS.threadLimitPolicy, "reap");
+  writeJson(f.globalFile, { maxThreads: 5 });
+  assert.equal(load(f).settings.threadLimitPolicy, "reap");
+  for (const policy of THREAD_LIMIT_POLICIES) {
+    const user = { ...DEFAULTS, threadLimitPolicy: policy };
+    save(f, "user", user);
+    assert.deepEqual(load(f, false), { settings: user, diagnostics: [] });
+    assert.equal(JSON.parse(readFileSync(f.globalFile, "utf8")).threadLimitPolicy, policy);
+    const project = { ...user, threadLimitPolicy: policy === "rotate" ? "reap" : "rotate" };
+    save(f, "project", project);
+    assert.deepEqual(load(f), { settings: project, diagnostics: [] });
+    assert.equal(load(f, false).settings.threadLimitPolicy, policy);
+  }
+  writeJson(f.globalFile, { threadLimitPolicy: "rotate", maxThreads: 5 });
+  writeJson(f.projectFile, { threadLimitPolicy: "error", maxThreads: 2 });
+  const result = load(f);
+  assert.deepEqual(result.settings, { ...DEFAULTS, threadLimitPolicy: "rotate", maxThreads: 5 });
+  assert.equal(result.diagnostics.length, 1);
+  assert.match(result.diagnostics[0], /threadLimitPolicy must be reap or rotate/);
 });
 
-test("Final Recap rejects non-booleans atomically when loading and saving", (t) => {
+test("legacy finalRecap settings are ignored without invalidating other settings", (t) => {
   const f = fixture(t);
-  save(f, "user", { ...DEFAULTS, finalRecap: true, maxLevels: 5 });
-  const before = readFileSync(f.globalFile, "utf8");
-  for (const invalid of ["true", "false", 0, 1, null, [], {}]) {
-    writeJson(f.projectFile, { finalRecap: invalid, maxLevels: 2 });
-    const result = load(f);
-    assert.deepEqual(result.settings, { ...DEFAULTS, finalRecap: true, maxLevels: 5 });
-    assert.equal(result.diagnostics.length, 1);
-    assert.match(result.diagnostics[0], escape(f.projectFile));
-    assert.match(result.diagnostics[0], /finalRecap must be a boolean/);
-    rejects(() => save(f, "user", { ...DEFAULTS, finalRecap: invalid }), /finalRecap must be a boolean/);
-    assert.equal(readFileSync(f.globalFile, "utf8"), before);
+  for (const value of [true, false, "invalid"]) {
+    writeJson(f.globalFile, { maxLevels: 5, finalRecap: value });
+    writeJson(f.projectFile, { maxConcurrent: 7, finalRecap: value });
+    assert.deepEqual(load(f), {
+      settings: { ...DEFAULTS, maxLevels: 5, maxConcurrent: 7 },
+      diagnostics: [],
+    });
   }
 });
-
 
 test("cost display defaults to a discoverable status key and validates all modes", (t) => {
   const f = fixture(t);
@@ -618,7 +681,6 @@ test("cost display defaults to a discoverable status key and validates all modes
     rejects(() => save(f, "user", { ...DEFAULTS, costDisplay: invalid }), /costDisplay must be/);
   }
 });
-
 
 test("cost value and icon settings round-trip independently with per-key precedence", (t) => {
   const f = fixture(t);
@@ -654,9 +716,9 @@ test("invalid cost values and icons reject the entire layer and refuse saving", 
   }
 });
 
-test("subagent extensions preserve legacy booleans and reject invalid scalar settings", (t) => {
+test("subagent extensions preserve legacy booleans, support defaults/overrides, and reject invalid settings", (t) => {
   const f = fixture(t);
-  assert.equal(load(f).settings.subagentExtensions, false);
+  assert.equal(load(f).settings.subagentExtensions, "defaults");
   save(f, "user", { ...DEFAULTS, subagentExtensions: true });
   assert.equal(load(f).settings.subagentExtensions, true);
   save(f, "project", { ...DEFAULTS, subagentExtensions: false });
@@ -667,30 +729,69 @@ test("subagent extensions preserve legacy booleans and reject invalid scalar set
   assert.equal(invalid.settings.subagentExtensions, true);
   assert.match(invalid.diagnostics.join("\n"), /subagentExtensions must be a boolean/);
   rejects(() => save(f, "user", { ...DEFAULTS, subagentExtensions: 1 }), /must be a boolean/);
+
+  // Override objects round-trip, deduplicate, sort, and collapse empty overrides to "defaults".
+  const overrides = {
+    deny: ["pi-gauge", "pi-context-prune", "pi-gauge"],
+    allow: ["pi-cache-graph", ".pi/extensions/local.ts"],
+  };
+  save(f, "project", { ...DEFAULTS, subagentExtensions: overrides });
+  assert.deepEqual(load(f).settings.subagentExtensions, {
+    allow: [".pi/extensions/local.ts", "pi-cache-graph"],
+    deny: ["pi-context-prune", "pi-gauge"],
+  });
+  save(f, "project", { ...DEFAULTS, subagentExtensions: { allow: [], deny: [] } });
+  assert.equal(load(f).settings.subagentExtensions, "defaults");
+
+  for (const badOverride of [
+    {},
+    { extra: [] },
+    { allow: ["a.ts"], extra: [] },
+    { allow: ["../outside.ts"] },
+    { deny: [123] },
+  ]) {
+    rejects(
+      () => save(f, "user", { ...DEFAULTS, subagentExtensions: badOverride }),
+      /subagentExtensions must be/,
+    );
+  }
+  rejects(
+    () =>
+      save(f, "user", {
+        ...DEFAULTS,
+        subagentExtensions: { allow: ["pi-cache-graph"], deny: ["pi-cache-graph"] },
+      }),
+    /cannot contain the same entry/,
+  );
 });
 
 test("layer snapshots preserve validated provenance, precedence and legacy normalization", (t) => {
   const f = fixture(t);
   const options = { ...f, includeProject: true };
   assert.deepEqual(loadManagerSettingsLayers(options), {
-    settings: DEFAULTS, diagnostics: [], global: {}, project: {}, scope: "user",
+    settings: DEFAULTS,
+    diagnostics: [],
+    global: {},
+    project: {},
+    scope: "user",
   });
   writeJson(f.globalFile, { maxLevels: 5, scopedModelFiltering: false, finalRecap: true });
   writeJson(f.projectFile, { maxLevels: 2, finalRecap: false });
   const loaded = loadManagerSettingsLayers(options);
   assert.deepEqual(loaded.global, {
-    maxLevels: 5, modelSelection: "pick-first-available", finalRecap: true,
+    maxLevels: 5,
+    modelSelection: "pick-first-available",
   });
-  assert.deepEqual(loaded.project, { maxLevels: 2, finalRecap: false });
+  assert.deepEqual(loaded.project, { maxLevels: 2 });
   assert.deepEqual(loaded.settings, {
-    ...DEFAULTS, maxLevels: 2, modelSelection: "pick-first-available",
+    ...DEFAULTS,
+    maxLevels: 2,
+    modelSelection: "pick-first-available",
   });
   assert.equal(loaded.scope, "project");
   assert.deepEqual(loaded.diagnostics, []);
   loaded.global.maxLevels = 20;
-  loaded.project.finalRecap = true;
   assert.equal(loaded.settings.maxLevels, 2);
-  assert.equal(loaded.settings.finalRecap, false);
   assert.equal(loadManagerSettingsLayers(options).global.maxLevels, 5);
 });
 
@@ -707,7 +808,11 @@ test("layer scope follows this project's file rather than legacy cross-project U
   mkdirSync(otherCwd);
   assert.equal(loadManagerSettingsLayers({ ...options, cwd: otherCwd }).scope, "user");
   assert.deepEqual(loadManagerSettingsLayers({ ...options, includeProject: false }), {
-    settings: DEFAULTS, diagnostics: [], global: {}, project: {}, scope: "user",
+    settings: DEFAULTS,
+    diagnostics: [],
+    global: {},
+    project: {},
+    scope: "user",
   });
 });
 
@@ -724,7 +829,7 @@ test("invalid regular layers have no provenance but project files still select P
     assert.equal(loaded.diagnostics.length, 1);
     assert.match(loaded.diagnostics[0], escape(f.projectFile));
   }
-  writeJson(f.globalFile, { maxLevels: 2, finalRecap: "invalid" });
+  writeJson(f.globalFile, { maxLevels: 2, widgetMode: "invalid" });
   writeJson(f.projectFile, { maxConcurrent: 7 });
   const loaded = loadManagerSettingsLayers({ ...f, includeProject: true });
   assert.deepEqual(loaded.global, {});
@@ -735,21 +840,37 @@ test("invalid regular layers have no provenance but project files still select P
 test("sparse saves inherit lower layers and do not snapshot unrelated values", (t) => {
   const f = fixture(t);
   const options = { ...f, includeProject: true };
-  assert.equal(saveManagerOverrides({ ...options, scope: "user", settings: {
-    ...DEFAULTS, maxLevels: 5, finalRecap: true,
-  } }), f.globalFile);
+  assert.equal(
+    saveManagerOverrides({
+      ...options,
+      scope: "user",
+      settings: {
+        ...DEFAULTS,
+        maxLevels: 5,
+      },
+    }),
+    f.globalFile,
+  );
   assert.deepEqual(JSON.parse(readFileSync(f.globalFile, "utf8")), {
-    maxLevels: 5, finalRecap: true,
+    maxLevels: 5,
   });
   const globalBefore = readFileSync(f.globalFile, "utf8");
-  saveManagerOverrides({ ...options, scope: "project", settings: {
-    ...load(f).settings, maxConcurrent: 7,
-  } });
+  saveManagerOverrides({
+    ...options,
+    scope: "project",
+    settings: {
+      ...load(f).settings,
+      maxConcurrent: 7,
+    },
+  });
   assert.deepEqual(JSON.parse(readFileSync(f.projectFile, "utf8")), { maxConcurrent: 7 });
   assert.equal(readFileSync(f.globalFile, "utf8"), globalBefore);
   writeJson(f.globalFile, { maxLevels: 8, finalRecap: false, costValue: "total" });
   assert.deepEqual(load(f).settings, {
-    ...DEFAULTS, maxLevels: 8, maxConcurrent: 7, costValue: "total",
+    ...DEFAULTS,
+    maxLevels: 8,
+    maxConcurrent: 7,
+    costValue: "total",
   });
   saveManagerOverrides({ ...options, scope: "project", settings: load(f, false).settings });
   assert.equal(readFileSync(f.projectFile, "utf8"), "{}\n");
@@ -763,7 +884,8 @@ test("saving built-in defaults in Project explicitly overrides changed global va
   writeJson(f.globalFile, { maxLevels: 5, finalRecap: true, costIcon: "wallet" });
   saveManagerOverrides({ ...f, includeProject: true, scope: "project", settings: DEFAULTS });
   assert.deepEqual(JSON.parse(readFileSync(f.projectFile, "utf8")), {
-    maxLevels: DEFAULTS.maxLevels, costIcon: DEFAULTS.costIcon, finalRecap: false,
+    maxLevels: DEFAULTS.maxLevels,
+    costIcon: DEFAULTS.costIcon,
   });
   assert.deepEqual(load(f).settings, DEFAULTS);
   saveManagerOverrides({ ...f, includeProject: true, scope: "user", settings: DEFAULTS });
@@ -774,17 +896,45 @@ test("sparse saves validate complete drafts and trust before any filesystem chan
   const f = fixture(t);
   const options = { ...f, includeProject: true };
   for (const scope of ["user", "project"] as const) {
-    for (const value of [null, [], {}, { ...DEFAULTS, maxLevels: 33 }, { ...DEFAULTS, extra: true }]) {
-      assert.throws(() => saveManagerOverrides({ ...options, scope, settings: value as ManagerSettings }));
+    for (const value of [
+      null,
+      [],
+      {},
+      { ...DEFAULTS, maxLevels: 33 },
+      { ...DEFAULTS, extra: true },
+    ]) {
+      assert.throws(() =>
+        saveManagerOverrides({ ...options, scope, settings: value as ManagerSettings }),
+      );
       assert.equal(existsSync(dirname(f.globalFile)), false);
       assert.equal(existsSync(join(f.cwd, ".pi")), false);
     }
   }
-  rejects(() => saveManagerOverrides({ ...options, includeProject: false, scope: "project", settings: DEFAULTS }), /not enabled\/trusted/);
-  rejects(() => saveManagerOverrides({ ...options, scope: "global" as "user", settings: DEFAULTS }), /Invalid settings scope/);
+  rejects(
+    () =>
+      saveManagerOverrides({
+        ...options,
+        includeProject: false,
+        scope: "project",
+        settings: DEFAULTS,
+      }),
+    /not enabled\/trusted/,
+  );
+  rejects(
+    () => saveManagerOverrides({ ...options, scope: "global" as "user", settings: DEFAULTS }),
+    /Invalid settings scope/,
+  );
   saveManagerOverrides({ ...options, scope: "user", settings: { ...DEFAULTS, maxLevels: 4 } });
   const before = readFileSync(f.globalFile, "utf8");
-  rejects(() => saveManagerOverrides({ ...options, scope: "user", settings: { ...DEFAULTS, finalRecap: "bad" } as unknown as ManagerSettings }), /boolean/);
+  rejects(
+    () =>
+      saveManagerOverrides({
+        ...options,
+        scope: "user",
+        settings: { ...DEFAULTS, nerdFontIcons: "bad" } as unknown as ManagerSettings,
+      }),
+    /boolean/,
+  );
   assert.equal(readFileSync(f.globalFile, "utf8"), before);
 });
 
@@ -832,19 +982,37 @@ test("project deactivation removes even malformed JSON but leaves directories an
 test("scope transitions require trust and a boolean without touching disk", (t) => {
   const f = fixture(t);
   for (const enabled of [false, true]) {
-    rejects(() => setManagerProjectSettings({ ...f, includeProject: false, enabled }), /not enabled\/trusted/);
+    rejects(
+      () => setManagerProjectSettings({ ...f, includeProject: false, enabled }),
+      /not enabled\/trusted/,
+    );
   }
-  rejects(() => setManagerProjectSettings({ ...f, includeProject: true, enabled: "yes" as unknown as boolean }), /Invalid project settings state/);
+  rejects(
+    () =>
+      setManagerProjectSettings({
+        ...f,
+        includeProject: true,
+        enabled: "yes" as unknown as boolean,
+      }),
+    /Invalid project settings state/,
+  );
   assert.equal(existsSync(join(f.cwd, ".pi")), false);
   assert.equal(existsSync(dirname(f.globalFile)), false);
 });
 
 test("new layer and persistence APIs reject project symlinks at every owned path", (t) => {
-  for (const segments of [[], [".pi"], [".pi", "agent"], [".pi", "agent", "subagent-manager"], [".pi", "agent", "subagent-manager", "settings.json"]]) {
+  for (const segments of [
+    [],
+    [".pi"],
+    [".pi", "agent"],
+    [".pi", "agent", "subagent-manager"],
+    [".pi", "agent", "subagent-manager", "settings.json"],
+  ]) {
     const f = fixture(t);
     const link = join(f.cwd, ...segments);
     const target = join(f.root, "outside");
-    const targetFile = link === f.projectFile ? target : join(target, relative(link, f.projectFile));
+    const targetFile =
+      link === f.projectFile ? target : join(target, relative(link, f.projectFile));
     writeJson(targetFile, { maxLevels: 9 });
     rmSync(link, { recursive: true, force: true });
     mkdirSync(dirname(link), { recursive: true });
@@ -855,9 +1023,17 @@ test("new layer and persistence APIs reject project symlinks at every owned path
     assert.deepEqual(loaded.project, {});
     assert.match(loaded.diagnostics[0], /Unsafe symlink path/);
     for (const enabled of [true, false]) {
-      rejects(() => setManagerProjectSettings({ ...options, enabled }), /Unsafe symlink path/, link);
+      rejects(
+        () => setManagerProjectSettings({ ...options, enabled }),
+        /Unsafe symlink path/,
+        link,
+      );
     }
-    rejects(() => saveManagerOverrides({ ...options, scope: "project", settings: DEFAULTS }), /Unsafe symlink path/, link);
+    rejects(
+      () => saveManagerOverrides({ ...options, scope: "project", settings: DEFAULTS }),
+      /Unsafe symlink path/,
+      link,
+    );
     assert.equal(readFileSync(targetFile, "utf8"), '{"maxLevels":9}');
     assert.ok(lstatSync(link).isSymbolicLink());
   }
@@ -870,10 +1046,17 @@ test("new persistence APIs reject nonregular files and invalid owned directories
     if (fileInsteadOfDirectory) writeFileSync(unsafe, "not a directory");
     else mkdirSync(unsafe, { recursive: true });
     const options = { ...f, includeProject: true };
-    const pattern = fileInsteadOfDirectory ? /Settings directory must be a directory/ : /Settings must be a regular file/;
+    const pattern = fileInsteadOfDirectory
+      ? /Settings directory must be a directory/
+      : /Settings must be a regular file/;
     assert.match(loadManagerSettingsLayers(options).diagnostics[0], pattern);
-    for (const enabled of [true, false]) rejects(() => setManagerProjectSettings({ ...options, enabled }), pattern, unsafe);
-    rejects(() => saveManagerOverrides({ ...options, scope: "project", settings: DEFAULTS }), pattern, unsafe);
+    for (const enabled of [true, false])
+      rejects(() => setManagerProjectSettings({ ...options, enabled }), pattern, unsafe);
+    rejects(
+      () => saveManagerOverrides({ ...options, scope: "project", settings: DEFAULTS }),
+      pattern,
+      unsafe,
+    );
     assert.ok(existsSync(unsafe));
   }
 });
@@ -882,13 +1065,22 @@ test("sparse Project saves normalize legacy values but reject malformed global b
   const f = fixture(t);
   const options = { ...f, includeProject: true, scope: "project" as const };
   writeJson(f.globalFile, { scopedModelFiltering: false, costValue: "total" });
-  saveManagerOverrides({ ...options, settings: {
-    ...DEFAULTS, modelSelection: "pick-first-available", costValue: "total", maxThreads: 90,
-  } });
+  saveManagerOverrides({
+    ...options,
+    settings: {
+      ...DEFAULTS,
+      modelSelection: "pick-first-available",
+      costValue: "total",
+      maxThreads: 90,
+    },
+  });
   assert.deepEqual(JSON.parse(readFileSync(f.projectFile, "utf8")), { maxThreads: 90 });
-  writeJson(f.globalFile, { maxLevels: 5, finalRecap: "invalid" });
+  writeJson(f.globalFile, { maxLevels: 5, widgetMode: "invalid" });
   const before = readFileSync(f.projectFile, "utf8");
-  rejects(() => saveManagerOverrides({ ...options, settings: { ...DEFAULTS, maxConcurrent: 7 } }), /global settings are invalid/);
+  rejects(
+    () => saveManagerOverrides({ ...options, settings: { ...DEFAULTS, maxConcurrent: 7 } }),
+    /global settings are invalid/,
+  );
   assert.equal(readFileSync(f.projectFile, "utf8"), before);
   assert.equal(load(f).settings.maxLevels, DEFAULTS.maxLevels);
   assert.equal(load(f).settings.maxThreads, 90);
@@ -909,7 +1101,11 @@ test("sparse Global saves reject unsafe global paths without reading untrusted P
   assert.deepEqual(loaded.global, {});
   assert.deepEqual(loaded.project, {});
   assert.equal(loaded.scope, "user");
-  rejects(() => saveManagerOverrides({ ...options, scope: "user", settings: DEFAULTS }), /Unsafe symlink path/, f.globalFile);
+  rejects(
+    () => saveManagerOverrides({ ...options, scope: "user", settings: DEFAULTS }),
+    /Unsafe symlink path/,
+    f.globalFile,
+  );
   assert.equal(readFileSync(target, "utf8"), '{"maxLevels":9}');
   rmSync(f.globalFile);
   saveManagerOverrides({ ...options, scope: "user", settings: { ...DEFAULTS, maxLevels: 4 } });
@@ -928,9 +1124,13 @@ test("expected layers prevent stale inherited drafts from snapshotting changed g
     writeJson(f.globalFile, { maxLevels: 8 });
     const before = readFileSync(f.globalFile, "utf8");
     const projectBefore = scope === "project" ? readFileSync(f.projectFile, "utf8") : undefined;
-    rejects(() => saveManagerOverrides({ ...options, scope, settings: draft, expectedLayers }), /changed on disk.*Reopen settings/);
+    rejects(
+      () => saveManagerOverrides({ ...options, scope, settings: draft, expectedLayers }),
+      /changed on disk.*Reopen settings/,
+    );
     assert.equal(readFileSync(f.globalFile, "utf8"), before);
-    if (projectBefore !== undefined) assert.equal(readFileSync(f.projectFile, "utf8"), projectBefore);
+    if (projectBefore !== undefined)
+      assert.equal(readFileSync(f.projectFile, "utf8"), projectBefore);
     else assert.equal(existsSync(join(f.cwd, ".pi")), false);
   }
 });
@@ -943,11 +1143,19 @@ test("snapshot comparison ignores property order while preserving known layer ch
   const expectedLayers = loadManagerSettingsLayers(options);
   writeFileSync(f.globalFile, ' { "finalRecap": true, "maxLevels": 5 }\n');
   writeJson(f.projectFile, { costValue: "total", maxThreads: 90 });
-  saveManagerOverrides({ ...options, scope: "project", settings: {
-    ...expectedLayers.settings, maxConcurrent: 7,
-  }, expectedLayers });
+  saveManagerOverrides({
+    ...options,
+    scope: "project",
+    settings: {
+      ...expectedLayers.settings,
+      maxConcurrent: 7,
+    },
+    expectedLayers,
+  });
   assert.deepEqual(JSON.parse(readFileSync(f.projectFile, "utf8")), {
-    maxConcurrent: 7, maxThreads: 90, costValue: "total",
+    maxConcurrent: 7,
+    maxThreads: 90,
+    costValue: "total",
   });
 });
 
@@ -957,13 +1165,23 @@ test("snapshot guards notice project edits, scope changes and diagnostic changes
   for (const mutation of ["project-key", "project-created", "diagnostic", "trust"] as const) {
     rmSync(join(f.cwd, ".pi"), { recursive: true, force: true });
     writeJson(f.globalFile, { maxLevels: 5 });
-    if (mutation === "project-key" || mutation === "trust") writeJson(f.projectFile, { maxThreads: 90 });
+    if (mutation === "project-key" || mutation === "trust")
+      writeJson(f.projectFile, { maxThreads: 90 });
     const expectedLayers = loadManagerSettingsLayers(options);
     if (mutation === "project-key") writeJson(f.projectFile, { maxThreads: 100 });
     else if (mutation === "project-created") writeJson(f.projectFile, {});
     else if (mutation === "diagnostic") writeJson(f.globalFile, "{malformed");
     const currentOptions = { ...options, includeProject: mutation !== "trust" };
-    rejects(() => saveManagerOverrides({ ...currentOptions, scope: "user", settings: expectedLayers.settings, expectedLayers }), /Reopen settings/);
+    rejects(
+      () =>
+        saveManagerOverrides({
+          ...currentOptions,
+          scope: "user",
+          settings: expectedLayers.settings,
+          expectedLayers,
+        }),
+      /Reopen settings/,
+    );
   }
 });
 
@@ -974,7 +1192,10 @@ test("malformed global refuses Project saves without creating files, while Globa
   const expectedLayers = loadManagerSettingsLayers(options);
   const settings = { ...DEFAULTS, maxConcurrent: 7 };
   const before = readFileSync(f.globalFile, "utf8");
-  rejects(() => saveManagerOverrides({ ...options, scope: "project", settings, expectedLayers }), /global settings are invalid/);
+  rejects(
+    () => saveManagerOverrides({ ...options, scope: "project", settings, expectedLayers }),
+    /global settings are invalid/,
+  );
   assert.equal(existsSync(join(f.cwd, ".pi")), false);
   assert.equal(readFileSync(f.globalFile, "utf8"), before);
   saveManagerOverrides({ ...options, scope: "user", settings, expectedLayers });
@@ -990,7 +1211,10 @@ test("snapshot guards prevent changed global values during both scope confirmati
     if (!enabled) writeJson(f.projectFile, { maxThreads: 90 });
     const expectedLayers = loadManagerSettingsLayers(options);
     writeJson(f.globalFile, { maxLevels: 8 });
-    rejects(() => setManagerProjectSettings({ ...options, enabled, expectedLayers }), /changed on disk.*Reopen settings/);
+    rejects(
+      () => setManagerProjectSettings({ ...options, enabled, expectedLayers }),
+      /changed on disk.*Reopen settings/,
+    );
     if (enabled) assert.equal(existsSync(join(f.cwd, ".pi")), false);
     else assert.deepEqual(JSON.parse(readFileSync(f.projectFile, "utf8")), { maxThreads: 90 });
   }
@@ -1024,33 +1248,75 @@ test("checklistIntegration is an opt-in boolean validated on load and save", (t)
   rejects(() => save(f, "user", { ...DEFAULTS, checklistIntegration: 1 }), /must be a boolean/);
 });
 
+test("model failure fallthrough is an opt-in Lab boolean validated on load and save", (t) => {
+  const f = fixture(t);
+  assert.equal(load(f).settings.modelFailureFallthrough, false);
+  save(f, "user", { ...DEFAULTS, modelFailureFallthrough: true });
+  assert.equal(load(f).settings.modelFailureFallthrough, true);
+  writeJson(f.projectFile, { modelFailureFallthrough: "yes" });
+  const invalid = load(f);
+  assert.equal(invalid.settings.modelFailureFallthrough, true);
+  assert.match(invalid.diagnostics.join("\n"), /modelFailureFallthrough must be a boolean/);
+  rejects(() => save(f, "user", { ...DEFAULTS, modelFailureFallthrough: 1 }), /must be a boolean/);
+});
+
 test("housekeeping is an opt-in labs pair validated on load and save, persisting per scope", (t) => {
   const f = fixture(t);
   const defaults = load(f).settings;
   assert.equal(defaults.housekeepingEnabled, false);
   assert.equal(defaults.housekeepingModel, "");
-  save(f, "user", { ...DEFAULTS, housekeepingEnabled: true, housekeepingModel: "anthropic/claude-haiku-5-5" });
+  assert.equal(defaults.housekeepingThinkingLevel, "low");
+  save(f, "user", {
+    ...DEFAULTS,
+    housekeepingEnabled: true,
+    housekeepingModel: "anthropic/claude-haiku-5-5",
+    housekeepingThinkingLevel: "high",
+  });
   const saved = load(f).settings;
   assert.equal(saved.housekeepingEnabled, true);
   assert.equal(saved.housekeepingModel, "anthropic/claude-haiku-5-5");
-  writeJson(f.projectFile, { housekeepingModel: "openai/gpt-5-mini" });
+  assert.equal(saved.housekeepingThinkingLevel, "high");
+  writeJson(f.projectFile, {
+    housekeepingModel: "openai/gpt-5-mini",
+    housekeepingThinkingLevel: "minimal",
+  });
   const layered = load(f);
   assert.equal(layered.settings.housekeepingModel, "openai/gpt-5-mini");
+  assert.equal(layered.settings.housekeepingThinkingLevel, "minimal");
   assert.equal(layered.settings.housekeepingEnabled, true, "unset project key inherits global");
-  assert.equal(load(f, false).settings.housekeepingModel, "anthropic/claude-haiku-5-5", "untrusted project ignored");
+  assert.equal(
+    load(f, false).settings.housekeepingModel,
+    "anthropic/claude-haiku-5-5",
+    "untrusted project ignored",
+  );
   // Ids may contain slashes; only the first separates provider.
   writeJson(f.projectFile, { housekeepingModel: "openrouter/anthropic/claude-haiku" });
   assert.equal(load(f).settings.housekeepingModel, "openrouter/anthropic/claude-haiku");
   for (const bad of ["haiku", "a b/c", "/x", "x/"]) {
     writeJson(f.projectFile, { housekeepingModel: bad });
-    assert.match(load(f).diagnostics.join("\n"), /housekeepingModel must be empty or provider\/model-id/, bad);
-    rejects(() => save(f, "user", { ...DEFAULTS, housekeepingModel: bad }), /housekeepingModel must be empty or provider\/model-id/);
+    assert.match(
+      load(f).diagnostics.join("\n"),
+      /housekeepingModel must be empty or provider\/model-id/,
+      bad,
+    );
+    rejects(
+      () => save(f, "user", { ...DEFAULTS, housekeepingModel: bad }),
+      /housekeepingModel must be empty or provider\/model-id/,
+    );
   }
   writeJson(f.projectFile, { housekeepingEnabled: "yes" });
   assert.match(load(f).diagnostics.join("\n"), /housekeepingEnabled must be a boolean/);
   rejects(() => save(f, "user", { ...DEFAULTS, housekeepingEnabled: 1 }), /must be a boolean/);
+  writeJson(f.projectFile, { housekeepingThinkingLevel: "turbo" });
+  assert.match(
+    load(f).diagnostics.join("\n"),
+    /housekeepingThinkingLevel must be one of: off, minimal, low, medium, high, xhigh, max/,
+  );
+  rejects(
+    () => save(f, "user", { ...DEFAULTS, housekeepingThinkingLevel: "turbo" }),
+    /housekeepingThinkingLevel must be one of/,
+  );
 });
-
 
 test("extension selections round-trip, override layers and compare structurally", (t) => {
   const f = fixture(t);
@@ -1059,11 +1325,47 @@ test("extension selections round-trip, override layers and compare structurally"
   save(f, "user", { ...DEFAULTS, subagentExtensions: files });
   assert.deepEqual(load(f).settings.subagentExtensions, files);
   const snapshot = loadManagerSettingsLayers(options);
-  saveManagerOverrides({ ...options, scope: "project", settings: { ...snapshot.settings, subagentExtensions: [...files] }, expectedLayers: snapshot });
+  saveManagerOverrides({
+    ...options,
+    scope: "project",
+    settings: { ...snapshot.settings, subagentExtensions: [...files] },
+    expectedLayers: snapshot,
+  });
   assert.deepEqual(JSON.parse(readFileSync(f.projectFile, "utf8")), {});
-  saveManagerOverrides({ ...options, scope: "project", settings: { ...snapshot.settings, subagentExtensions: [] } });
+  saveManagerOverrides({
+    ...options,
+    scope: "project",
+    settings: { ...snapshot.settings, subagentExtensions: [] },
+  });
   assert.deepEqual(load(f).settings.subagentExtensions, []);
-  for (const invalid of [["relative.ts"], [1], [null], {}]) {
-    rejects(() => save(f, "user", { ...DEFAULTS, subagentExtensions: invalid }), /subagentExtensions must be/);
+  for (const invalid of [
+    ["../outside.ts"],
+    ["dir/../file.ts"],
+    ["."],
+    ["$PI_CODING_AGENT_DIR"],
+    ["$PI_CODING_AGENT_DIR/"],
+    ["$PI_CODING_AGENT_DIR/../outside.ts"],
+    [1],
+    [null],
+    {},
+    "invalid",
+  ]) {
+    rejects(
+      () => save(f, "user", { ...DEFAULTS, subagentExtensions: invalid }),
+      /subagentExtensions must be/,
+    );
   }
+});
+
+test("fork history is a separately scoped, default-off boolean", (t) => {
+  const f = fixture(t);
+  assert.equal(load(f).settings.forkHistorySummaries, false);
+  save(f, "user", { ...DEFAULTS, forkHistorySummaries: true });
+  assert.equal(load(f).settings.forkHistorySummaries, true);
+  writeJson(f.projectFile, { forkHistorySummaries: false });
+  assert.equal(load(f).settings.forkHistorySummaries, false);
+  assert.equal(load(f, false).settings.forkHistorySummaries, true);
+  writeJson(f.projectFile, { forkHistorySummaries: "yes" });
+  assert.match(load(f).diagnostics.join("\n"), /forkHistorySummaries must be a boolean/);
+  rejects(() => save(f, "user", { ...DEFAULTS, forkHistorySummaries: 1 }), /must be a boolean/);
 });

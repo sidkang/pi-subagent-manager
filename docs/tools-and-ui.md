@@ -11,7 +11,7 @@ The allow/block tool picker lists session tools flat, except MCP tools named `mc
 | Tool           | Purpose                                              |
 | -------------- | ---------------------------------------------------- |
 | `agent_types`  | Names, descriptions, resolved models and thinking    |
-| `agent_spawn`  | Start `{path, type, task, model?, wait?, timeoutMs?}`. Waits by default. |
+| `agent_spawn`  | Start `{path, type, task, wait?, timeoutMs?}`. Waits by default. |
 | `agent_wait`   | Wait for settlement; optional `timeoutMs`            |
 | `agent_steer`  | Send `{path, message?, timeoutMs?}`; queues/resumes and/or re-arms timeout|
 | `agent_status` | Inspect one path or list visible threads             |
@@ -22,16 +22,8 @@ The allow/block tool picker lists session tools flat, except MCP tools named `mc
 
 `agent_types` returns one compact line per type, with the model and effective thinking level
 that a new child of the caller would use under current settings. Unresolvable types are
-marked unavailable with a reason. A type whose `models` list has several entries also lists them,
-because `agent_spawn` may choose among them. Advisory model suggestions and UI metadata are
-omitted. Spawning under another parent path can change inherited settings.
-
-`agent_spawn` accepts an optional `model` in pi's `provider/model-id[:thinking]` form, such as
-`claude/opus-5.5:xhigh`. The model must be an entry of the type's `models` list. An exact entry wins;
-otherwise a trailing thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) is
-split off and sets this agent's thinking level. The choice is kept with the agent, so resuming it
-after a reload uses the same model. Model Picking still applies, so a scoped mode refuses a model
-outside `/scoped-models`, and **Use Current** refuses any choice.
+marked unavailable with a reason. Preference lists, advisory model suggestions and UI metadata
+are omitted. Spawning under another parent path can change inherited settings.
 
 ```json
 {
@@ -44,15 +36,15 @@ outside `/scoped-models`, and **Use Current** refuses any choice.
 
 Then `agent_wait` or `agent_status` on `/root/controller-security-research`.
 
-Child progress and completion notifications are retained in the main agent's context without adding visible chat messages. When a detached (`wait: false`) agent completes, fails or is stopped, the main agent receives a message event that starts a new turn if it is idle (or right after its current turn settles), so it never has to poll. Progress updates and foreground results do not start a turn. The opt-in **[labs] Final Recap** setting changes this: completion messages for async agents are recorded without waking the main agent, and once **all outstanding async agents have reported**, one recap turn summarizes them. Enabling it uses more tokens and context. Use the Agents widget, `/agents tree`, or `agent_output` to inspect child status and answers. With the opt-in **[labs] Housekeeping model**, `/agents tree` shows a model-written one-line summary of each running agent's current work in place of its raw tool-call line (see [settings](settings.md#labs-housekeeping-model-housekeepingenabled-housekeepingmodel)).
+Child progress and completion notifications are retained in the main agent's context without adding visible chat messages. When all outstanding detached (`wait: false`) agents have completed, failed or stopped, a completion/continuation turn starts when the main agent is idle. It collects results and continues unfinished work or recaps a completed task. Progress updates and foreground results do not start a turn. Automatic turns use additional tokens and context. Use the Agents widget, `/agents tree`, or `agent_output` to inspect child status and answers. With the opt-in **[labs] Housekeeping model**, `/agents tree` shows a model-written one-line summary of each running agent's current work in place of its raw tool-call line (see [settings](settings.md#labs-housekeeping-model-housekeepingenabled-housekeepingmodel)).
 
-`agent_spawn` accepts an optional `timeoutMs` (30000–300000, i.e. 30s–5min; out-of-range values are rejected; no timeout when omitted). If the child is still running when it elapses, the parent receives an event (always waking an idle main agent, even in recap mode) with the child's state, status, elapsed time, tokens and recent output. The child is **not** stopped; the parent decides to wait, steer or stop it. The timer is cleared when the child completes, fails, stops or is cancelled, and on session shutdown. It is not re-armed when a child is later resumed with `agent_steer`. `agent_steer` also accepts `timeoutMs` (same 30s–5min range) and `message` is then optional: `timeoutMs` alone only re-arms a running child's timer from now (no steering or resume; error if the child is not running), e.g. after a timeout event shows it is still progressing; with both, the child is steered/resumed and the timer re-armed. At least one of the two is required.
+`agent_spawn` accepts an optional `timeoutMs` (30000–300000, i.e. 30s–5min; out-of-range values are rejected; no timeout when omitted). If the child is still running when it elapses, the parent receives an event (always waking an idle main agent) with the child's state, status, elapsed time, tokens and recent output. The child is **not** stopped; the parent decides to wait, steer or stop it. The timer is cleared when the child completes, fails, stops or is cancelled, and on session shutdown. It is not re-armed when a child is later resumed with `agent_steer`. `agent_steer` also accepts `timeoutMs` (same 30s–5min range) and `message` is then optional: `timeoutMs` alone only re-arms a running child's timer from now (no steering or resume; error if the child is not running), e.g. after a timeout event shows it is still progressing; with both, the child is steered/resumed and the timer re-armed. At least one of the two is required.
 
 ## Parallel and nested work
 
 - Launch **all independent siblings with `wait: false`, then wait**. Spawning one foreground child and waiting before the next is sequential.
 - Nesting works the same way: `/root` launches `team-a` and `team-b`; each launches its own workers.
-- Only `architect` delegates among bundled types. A custom coordinator needs `agent_spawn` and `agent_wait` in `tools.allow`.
+- Bundled delegation is explicit: architect → coder/reviewer/researcher/writer, coder → tasker, and writer → researcher. Researcher, reviewer, and tasker cannot delegate. A custom coordinator needs `agent_spawn` and `agent_wait` in `tools.allow` plus `allowedAgents`.
 - Limits are shared across the tree — see [settings](settings.md#max-levels-maxlevels).
 
 ## Commands
@@ -70,7 +62,7 @@ Child progress and completion notifications are retained in the main agent's con
 
 Both `fork:` and `fresh:` autocomplete available agent types and start detached agents: you can keep working in the main conversation while they run.
 
-`reap` shows how many agents are eligible before asking you to confirm. It frees retained-thread slots but preserves active parents and ancestors of retained threads. Reaped agents cannot be resumed; their session files are not deleted.
+`reap` shows how many agents are eligible before asking you to confirm. It frees retained-thread slots but preserves active parents and ancestors of retained threads. Reaped agents cannot be resumed; their session files are not deleted. When the retained-thread limit is reached, completed agents are reaped automatically; see [Thread limit policy](settings.md#thread-limit-policy-threadlimitpolicy).
 
 ### `/agents tree` keys
 
@@ -124,7 +116,7 @@ In full mode:
 - Agents are ordered newest-started first (spawn or resume); a branch ranks by its most recently started agent. The most recently started agents are preferred when previews overflow. Overflow is counted, not listed.
 - Time freezes while paused and resumes on continue.
 - A small status strip below the previews shows the running count (including starting agents) and **Press ← to open subagent browser**, including when agents overflow. The full footer also shows **→ collapse**. Minimal mode keeps **← browser** inline so it stays one line (**← expand** when it is a session collapse of full). Browser hints appear only while subagents are starting or running; RPC output omits keyboard hints.
-- With **[labs] Nerd Font icons** enabled, the selected Circle, Braille, or Hourglass loader appears before the preserved role icon in the widget and fullscreen tree/live-view headers. Each family provides completed, paused, failed, and stopped state icons. The minimal summary uses the same indicators for its status counts. Preview all families and states under **[labs] Loader style**. Animation timers stop on settlement or disposal; RPC output stays static.
+- The selected loader appears in the widget and fullscreen tree/live-view headers, before the role icon if enabled. Each family provides completed, paused, failed, and stopped state icons. The minimal summary uses the same indicators for its status counts. Preview all families and states under **Loader style**. Animation timers stop on settlement or disposal; RPC output stays static.
 
 ### Interrupts and stopping agents
 

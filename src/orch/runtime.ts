@@ -1,5 +1,12 @@
 import path from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  type AssistantMessage,
+  type AssistantMessageEvent,
+  type Model,
+  type SimpleStreamOptions,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath } from "node:fs/promises";
@@ -28,15 +35,22 @@ import {
 } from "./mailbox.ts";
 import { selectTools } from "../prefs/config.ts";
 import { TranscriptChannel } from "./transcript.ts";
+import { delegationGuidance } from "./prompt.ts";
 import { discoverSubagentExtensions, selectSubagentExtensions } from "./extensions.ts";
 import type { InheritedToolSource } from "./inherited-tools.ts";
-import type { ModelSelectionMode, SubagentExtensionSelection, ToolFilteringMode } from "../prefs/settings.ts";
+import { inheritedContextEntries } from "./context-entries.ts";
+import { HISTORY_ENTRY, readHistory } from "./history.ts";
+import type {
+  ModelSelectionMode,
+  SubagentExtensionSelection,
+  ToolFilteringMode,
+} from "../prefs/settings.ts";
+import { modelIdentity, getModelPreferences, selectPreferredModel } from "../prefs/models.ts";
 import {
-  modelIdentity,
-  getModelPreferences,
-  selectPreferredModel,
-  ModelPreferenceError,
-} from "../prefs/models.ts";
+  isModelFailureFallthroughEligible,
+  modelFailureLadderKey,
+  ModelFailureFallthroughState,
+} from "./model-failure-fallthrough.ts";
 import {
   THINKING_LEVELS,
   type AgentType,
@@ -57,6 +71,8 @@ import {
 const BUILTINS = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
 /** Persisted before transcript messages so older-leaf restores still carry ownership. */
 const THREAD_OWNERSHIP_TYPE = "pi-subagent:thread:v1";
+/** Branch-local monotonic model preference floor. It is never copied to another driver. */
+const MODEL_FAILOVER_FLOOR_TYPE = "pi-subagent:model-failover-floor:v1";
 const SESSION_FILE_ERROR =
   "Subagent sessionFile must be a JSONL file inside this root's session directory";
 type ScopedModel = ExtensionContext["scopedModels"][number];
@@ -74,6 +90,91 @@ function scopedModelsKey(scopedModels: readonly ScopedModel[]): string {
   return scopedModels
     .map(({ model, thinkingLevel }) => `${modelIdentity(model)}\0${thinkingLevel ?? ""}`)
     .join("\n");
+}
+
+const NON_ROUTABLE_PROVIDER_FAILURE =
+  /\b(?:context (?:length|window)|context_length_exceeded|maximum context|too many tokens|token limit|prompt too long|input (?:is )?too long|invalid_request(?:_error)?|content (?:filter|policy)|content_policy_violation|moderation|safety|policy(?: violation|_violation)|invalid[ _]tool(?:[ _]schema)?|tool[ _](?:schema|arguments?))\b/i;
+const PROVIDER_FAILURE_CODE =
+  /\b(?:model_not_found|model_unavailable|invalid_api_key|authentication_error|unauthorized|rate_limit(?:_exceeded)?|insufficient_quota|quota_exceeded|service_unavailable|provider_overloaded)\b/i;
+
+const asHttpStatus = (value: unknown): number | undefined => {
+  const status =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\d{3}$/.test(value)
+        ? Number(value)
+        : Number.NaN;
+  return Number.isInteger(status) && status >= 400 && status < 600 ? status : undefined;
+};
+
+function structuredProviderStatus(message: AssistantMessage): number | undefined {
+  const carrier = message as AssistantMessage & {
+    status?: unknown;
+    statusCode?: unknown;
+    error?: { status?: unknown; statusCode?: unknown };
+  };
+  return (
+    asHttpStatus(carrier.status) ??
+    asHttpStatus(carrier.statusCode) ??
+    asHttpStatus(carrier.error?.status) ??
+    asHttpStatus(carrier.error?.statusCode)
+  );
+}
+
+function providerEnvelopeStatus(text: string): number | undefined {
+  const anchored =
+    text.match(/^\s*([45]\d{2})(?:\s*:\s*|\s+(?!ms\b|seconds?\b))/i) ??
+    text.match(/^\s*OpenAI\s+(?:API\s+)?error\s*\(([45]\d{2})\)\s*:/i) ??
+    text.match(/^\s*Anthropic\s+([45]\d{2})\s*(?::|\{)/i);
+  if (anchored) return asHttpStatus(anchored[1]);
+
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || !("error" in parsed)) return undefined;
+    const error = (parsed as { error?: unknown }).error;
+    if (!error || typeof error !== "object") return undefined;
+    const carrier = error as { status?: unknown; statusCode?: unknown; code?: unknown };
+    // Google-style normalized JSON uses error.code for the HTTP status.
+    return (
+      asHttpStatus(carrier.status) ?? asHttpStatus(carrier.statusCode) ?? asHttpStatus(carrier.code)
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/** Retry only genuine provider/client HTTP failures emitted before generation starts. */
+export function isRoutableProviderFailure(message: AssistantMessage, status?: number): boolean {
+  if (message.stopReason !== "error" || !message.errorMessage) return false;
+  const text = message.errorMessage;
+  // Request, context, tool and policy defects belong to this request, regardless of an
+  // HTTP status (some providers report them as 5xx). Never move those requests elsewhere.
+  if (NON_ROUTABLE_PROVIDER_FAILURE.test(text)) return false;
+  const httpStatus =
+    asHttpStatus(status) ?? structuredProviderStatus(message) ?? providerEnvelopeStatus(text);
+  if (httpStatus !== undefined) return true;
+  return PROVIDER_FAILURE_CODE.test(text);
+}
+
+function streamRuntimeError(model: Model<any>, error: unknown): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    provider: model.provider,
+    model: model.id,
+    api: model.api,
+    stopReason: "error",
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now(),
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+  };
 }
 
 function isJsonlWithin(directory: string, file: string): boolean {
@@ -157,7 +258,16 @@ async function assertAcceptedSessionFile(
   }
 }
 
-const SNIPPET_KEYS = ["command", "path", "file_path", "filePath", "pattern", "query", "url", "description"];
+const SNIPPET_KEYS = [
+  "command",
+  "path",
+  "file_path",
+  "filePath",
+  "pattern",
+  "query",
+  "url",
+  "description",
+];
 /** Short single-line argument hint for housekeeping summaries; never shown verbatim as status. */
 export function toolArgumentSnippet(args: unknown): string | undefined {
   if (args === null || args === undefined) return undefined;
@@ -175,7 +285,10 @@ export function toolArgumentSnippet(args: unknown): string | undefined {
       }
     }
   }
-  const clean = text?.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").replace(/\s+/g, " ").trim();
+  const clean = text
+    ?.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return clean ? clean.slice(0, 160) : undefined;
 }
 
@@ -185,7 +298,10 @@ export function createDriverFactory(
   getModelSelection: () => ModelSelectionMode = () => "pick-first-scoped",
   getToolFiltering: () => ToolFilteringMode = () => "allowed",
   getInheritedTools: () => InheritedToolSource = () => ({ tools: [], activeNames: [] }),
-  getSubagentExtensions: () => SubagentExtensionSelection = () => false,
+  getSubagentExtensions: () => SubagentExtensionSelection = () => "defaults",
+  getRootShellSettings: () => { shellCommandPrefix?: string; shellPath?: string } = () => ({}),
+  getModelFailureFallthrough: () => boolean = () => false,
+  modelFailureState = new ModelFailureFallthroughState(),
 ): DriverFactory & {
   resolveAgentSettings(type: AgentType, parentPath: string): ResolvedAgentSettings;
 } {
@@ -202,33 +318,29 @@ export function createDriverFactory(
     const available = new Set(availableModelCandidates().map(({ model }) => modelIdentity(model)));
     return scopedModels.filter(({ model }) => available.has(modelIdentity(model)));
   };
+  // Pi represents an unrestricted scope with an empty array.
   const selectTypeModelPreference = (
     type: AgentType,
-    candidates: readonly { model: { provider: string; id: string } }[],
+    scopedModels: readonly ScopedModel[],
     filtering: boolean,
+    preferenceFloor?: string,
+    includeFloor = true,
   ) => {
-    try {
-      return selectPreferredModel(type, candidates, filtering);
-    } catch (error) {
-      if (
-        filtering &&
-        candidates.length === 0 &&
-        error instanceof Error &&
-        !error.message.includes("[]")
-      ) {
-        const message = `${error.message} Current /scoped-models scope: [].`;
-        throw error instanceof ModelPreferenceError
-          ? new ModelPreferenceError(message, error.scopedModelFiltering)
-          : new Error(message);
-      }
-      throw error;
-    }
+    const restricted = filtering && scopedModels.length > 0;
+    return selectPreferredModel(
+      type,
+      restricted ? availableScopedModels(scopedModels) : availableModelCandidates(),
+      restricted,
+      preferenceFloor,
+      includeFloor,
+    );
   };
   // Discovery and new/restored drivers share model selection and thinking inheritance.
   const resolveInitialSettings = (
     type: AgentType,
     parentPath?: string | null,
     restored?: ReturnType<SessionManager["buildSessionContext"]>,
+    preferenceFloor?: string,
   ) => {
     const ctx = getRootContext();
     const parent = parentPath
@@ -243,11 +355,13 @@ export function createDriverFactory(
       id = ctx.model?.id;
     } else if (preferences !== undefined) {
       const filtering = mode === "pick-first-scoped";
-      const candidates = filtering
-        ? availableScopedModels(normalizeScopedModels(ctx.scopedModels))
-        : availableModelCandidates();
       ({ provider, id } = parseModelIdentity(
-        selectTypeModelPreference(type, candidates, filtering)!,
+        selectTypeModelPreference(
+          type,
+          normalizeScopedModels(ctx.scopedModels),
+          filtering,
+          preferenceFloor,
+        )!,
       ));
     } else if (restored?.model) {
       provider = restored.model.provider;
@@ -263,7 +377,18 @@ export function createDriverFactory(
   };
   const resolveAgentSettings = (type: AgentType, parentPath: string): ResolvedAgentSettings => {
     const ctx = getRootContext();
-    const { provider, id, thinkingLevel } = resolveInitialSettings(type, parentPath);
+    const preferences =
+      getModelSelection() === "use-current" ? undefined : getModelPreferences(type);
+    const floor =
+      getModelFailureFallthrough() && preferences
+        ? modelFailureState.floor(modelFailureLadderKey(type.name, preferences), preferences)
+        : undefined;
+    const { provider, id, thinkingLevel } = resolveInitialSettings(
+      type,
+      parentPath,
+      undefined,
+      floor,
+    );
     const model =
       normalizeScopedModels(ctx.scopedModels).find(
         ({ model }) => model.provider === provider && model.id === id,
@@ -347,22 +472,73 @@ export function createDriverFactory(
           sessionManager.appendMessage(message);
         }
       }
+      for (const entry of options.inheritedContextEntries ?? []) {
+        sessionManager.appendCustomEntry(entry.customType, entry.data);
+      }
     }
     const restored = options.sessionFile ? sessionManager.buildSessionContext() : undefined;
     const modelSelection = getModelSelection();
     // Use Current ignores definition preferences, including for restored/nested sessions.
     const modelPreferences =
       modelSelection === "use-current" ? undefined : getModelPreferences(options.type);
+    const stickyKey =
+      modelPreferences === undefined
+        ? undefined
+        : modelFailureLadderKey(options.type.name, modelPreferences);
+    const stickyEnabled = () => getModelFailureFallthrough() && stickyKey !== undefined;
+    let preferenceFloor: string | undefined;
+    const floorEntry = !stickyEnabled()
+      ? [...sessionManager.getBranch()]
+          .reverse()
+          .find(
+            (entry) => entry.type === "custom" && entry.customType === MODEL_FAILOVER_FLOOR_TYPE,
+          )
+      : undefined;
+    if (floorEntry?.type === "custom") {
+      const floor = (floorEntry.data as { model?: unknown } | undefined)?.model;
+      if (typeof floor !== "string")
+        throw new Error(
+          `Subagent ${JSON.stringify(options.path)} has invalid persisted model failover metadata; start a new session.`,
+        );
+      preferenceFloor = floor;
+      if (modelPreferences === undefined || !modelPreferences.includes(floor)) {
+        throw new Error(
+          `Subagent ${JSON.stringify(options.path)} has persisted model failover floor ${JSON.stringify(floor)}, but the current models configuration cannot resolve it. Restore the previous models configuration or start a new session.`,
+        );
+      }
+    }
+    const sharedPreferenceFloor = () =>
+      stickyEnabled() && stickyKey && modelPreferences
+        ? modelFailureState.floor(stickyKey, modelPreferences)
+        : undefined;
+    const effectivePreferenceFloor = () => {
+      if (!modelPreferences) return undefined;
+      const candidates = stickyEnabled() ? [sharedPreferenceFloor()] : [preferenceFloor];
+      let floor: string | undefined;
+      let floorIndex = -1;
+      for (const candidate of candidates) {
+        if (!candidate) continue;
+        const index = modelPreferences.indexOf(candidate);
+        if (index > floorIndex) {
+          floor = candidate;
+          floorIndex = index;
+        }
+      }
+      return floor;
+    };
     const filteringEnabled = () => getModelSelection() === "pick-first-scoped";
     const selectModelPreference = (
-      candidates: readonly { model: { provider: string; id: string } }[],
+      scopedModels: readonly ScopedModel[],
       filtering = filteringEnabled(),
-    ) => selectTypeModelPreference(options.type, candidates, filtering);
+      floor = effectivePreferenceFloor(),
+      includeFloor = true,
+    ) => selectTypeModelPreference(options.type, scopedModels, filtering, floor, includeFloor);
     const initialScopedModels = normalizeScopedModels(ctx.scopedModels);
     const { provider, id, thinkingLevel } = resolveInitialSettings(
       options.type,
       options.parentPath,
       restored,
+      effectivePreferenceFloor(),
     );
     options.signal.throwIfAborted();
     const runtime = await ModelRuntime.create({
@@ -432,17 +608,23 @@ export function createDriverFactory(
         (options.type.tools?.allow?.includes(name) && toolFiltering === "allowed"),
     );
     const projectTrusted = ctx.isProjectTrusted?.() ?? false;
-    const extensionPaths = extensionSelection === false || (Array.isArray(extensionSelection) && !extensionSelection.length)
-      ? []
-      : selectSubagentExtensions(
-          await discoverSubagentExtensions({ cwd: ctx.cwd, agentDir, projectTrusted }),
-          extensionSelection,
-        );
+    const { shellCommandPrefix, shellPath } = getRootShellSettings();
+    const extensionPaths =
+      extensionSelection === false ||
+      (Array.isArray(extensionSelection) && !extensionSelection.length)
+        ? []
+        : selectSubagentExtensions(
+            await discoverSubagentExtensions({ cwd: ctx.cwd, agentDir, projectTrusted }),
+            extensionSelection,
+          );
     const subagentExtensions = extensionPaths.length > 0;
     // Keep discovery settings OUT of this loader: reload() resolves packages with
     // auto-install enabled. An empty in-memory package/resource list ensures it
     // only loads the already-resolved files and cannot install missing packages.
-    const settingsManager = SettingsManager.inMemory({ cacheWarming: "off" }, { projectTrusted });
+    const settingsManager = SettingsManager.inMemory(
+      { cacheWarming: "off", shellCommandPrefix, shellPath },
+      { projectTrusted },
+    );
     let parkQueue = () => {};
     const pauseBoundary = () => {
       if (!options.shouldPause()) return undefined;
@@ -459,12 +641,7 @@ export function createDriverFactory(
     if (subagentExtensions)
       childEvents.on(DIAGNOSTIC_PROBE_CHANNEL, (payload) => {
         try {
-          if (
-            diagnosticsUnavailable() ||
-            !payload ||
-            typeof payload !== "object"
-          )
-            return;
+          if (diagnosticsUnavailable() || !payload || typeof payload !== "object") return;
           respondDiagnosticCapability(payload);
         } catch {
           /* Untrusted callbacks cannot escape into EventBus's stderr handler. */
@@ -529,10 +706,14 @@ export function createDriverFactory(
         options.type.systemPrompt,
         `Your thread path is ${options.path}.`,
         options.parentPath
-          ? `Your lexical parent is ${options.parentPath}; inherited conversation comes only from that parent.`
+          ? `Your lexical parent is ${options.parentPath}; inherited conversation comes only from that parent. Treat it as historical context, not your assignment; do not replay its tasks or actions. Your initial assignment is the task message after that history; follow subsequent instructions for your thread.`
           : "You are an independent root thread with no inherited history.",
         "When finished, give your final answer normally so it can be handed back. To retain unfinished work without a final answer, call agent_pause (if available), then stop; resume only when instructed.",
-        ...(allowed.has("agent_spawn") && allowed.has("agent_wait")
+        delegationGuidance(options.canSpawnChildren !== false, options.type.allowedAgents),
+        ...(options.canSpawnChildren !== false &&
+        (options.type.allowedAgents?.length ?? 0) > 0 &&
+        allowed.has("agent_spawn") &&
+        allowed.has("agent_wait")
           ? [
               "Name child paths with concise task-based kebab-case slugs (e.g. /root/controller-security-research), independent of type.",
               "For independent parallel work, launch all siblings with agent_spawn wait:false before calling agent_wait. Children share the main conversation's depth and concurrency limits; waiting parents count as active. Do not delegate work beyond your assigned scope.",
@@ -652,6 +833,13 @@ export function createDriverFactory(
       childEvents.clear();
       throw error;
     }
+    const noAutoReplay = new WeakSet<AssistantMessage>();
+    const retryOwner = session as unknown as {
+      _isRetryableError(message: AssistantMessage): boolean;
+    };
+    const sdkIsRetryableError = retryOwner._isRetryableError.bind(session);
+    retryOwner._isRetryableError = (message) =>
+      !noAutoReplay.has(message) && sdkIsRetryableError(message);
     const unsubscribeExtensionErrors = subagentExtensions
       ? session.extensionRunner.onError((error) =>
           options.onEvent({
@@ -703,16 +891,13 @@ export function createDriverFactory(
       currentIdentity: string | undefined,
       liveScopedModels: readonly ScopedModel[],
     ) => {
-      if (!filteringEnabled() || modelPreferences === undefined) return;
-      const preferredIdentity = selectModelPreference(
-        availableScopedModels(liveScopedModels),
-        true,
-      );
+      if (modelPreferences === undefined) return;
+      const preferredIdentity = selectModelPreference(liveScopedModels, filteringEnabled());
       if (!preferredIdentity) return;
       if (!currentIdentity) throw new Error(`Subagent ${options.path} has no selected model`);
       if (currentIdentity !== preferredIdentity) {
         throw new Error(
-          `Agent type ${JSON.stringify(options.type.name)} scope changed for subagent ${JSON.stringify(options.path)}: current model is ${currentIdentity} but preferred is ${preferredIdentity}; resume agent to use ${preferredIdentity}.`,
+          `Agent type ${JSON.stringify(options.type.name)} scope changed or credentials changed for subagent ${JSON.stringify(options.path)}: current model is ${currentIdentity} but preferred is ${preferredIdentity}; resume agent to use ${preferredIdentity}.`,
         );
       }
     };
@@ -730,14 +915,11 @@ export function createDriverFactory(
         session.setScopedModels([...liveScopedModels]);
         lastScopedModelsKey = key;
       }
-      if (!filteringEnabled() || modelPreferences === undefined) {
+      if ((!stickyEnabled() && !filteringEnabled()) || modelPreferences === undefined) {
         updateResolved();
         return;
       }
-      const preferredIdentity = selectModelPreference(
-        availableScopedModels(liveScopedModels),
-        true,
-      );
+      const preferredIdentity = selectModelPreference(liveScopedModels, filteringEnabled());
       if (!preferredIdentity) {
         updateResolved();
         return;
@@ -775,13 +957,6 @@ export function createDriverFactory(
     }
     diagnosticsInitialized = true;
     const streamFunction = session.agent.streamFunction;
-    session.agent.streamFunction = async (requestModel, context, streamOptions) => {
-      assertScopedRequestAuthorized(
-        modelIdentity(requestModel),
-        normalizeScopedModels(getRootContext().scopedModels),
-      );
-      return streamFunction(requestModel, context, streamOptions);
-    };
     const mailbox = new DurableMailbox(sessionManager);
     const emitCheckpoint = () =>
       options.onEvent({
@@ -790,20 +965,342 @@ export function createDriverFactory(
         sessionFile: session.sessionFile,
         sessionLeafId: sessionManager.getLeafId(),
       });
+    let persistedPreferenceFloor = floorEntry?.type === "custom" ? preferenceFloor : undefined;
+    const commitPreferenceFloor = (identity: string, advance: boolean) => {
+      // Lab fallthrough is deliberately memory-only and never consumes or writes the legacy marker.
+      if (stickyEnabled()) {
+        updateResolved();
+        return;
+      }
+      if (modelPreferences === undefined || (preferenceFloor === undefined && !advance)) {
+        updateResolved();
+        return;
+      }
+      const oldIndex =
+        preferenceFloor === undefined ? -1 : modelPreferences.indexOf(preferenceFloor);
+      const nextIndex = modelPreferences.indexOf(identity);
+      if (nextIndex < oldIndex)
+        throw new Error(
+          `Model failover for subagent ${JSON.stringify(options.path)} cannot move from ${preferenceFloor} back to ${identity}`,
+        );
+      preferenceFloor = identity;
+      if (persistedPreferenceFloor !== identity) {
+        sessionManager.appendCustomEntry(MODEL_FAILOVER_FLOOR_TYPE, { model: identity });
+        persistedPreferenceFloor = identity;
+        emitCheckpoint();
+      }
+      updateResolved();
+    };
+    const replacementFloor = (failedIdentity: string) => {
+      const current = effectivePreferenceFloor();
+      if (
+        current &&
+        modelPreferences &&
+        modelPreferences.indexOf(current) > modelPreferences.indexOf(failedIdentity)
+      )
+        return { floor: current, includeFloor: true };
+      return { floor: failedIdentity, includeFloor: false };
+    };
+    const startModelAttempt = async (
+      attemptModel: Model<any>,
+      context: TranscriptContext,
+      streamOptions: SimpleStreamOptions | undefined,
+      failedIdentity?: string,
+      priorProvider?: string,
+    ) => {
+      await mirrorRuntimeAuth(attemptModel.provider);
+      const identity = modelIdentity(attemptModel);
+      const liveScopedModels = normalizeScopedModels(getRootContext().scopedModels);
+      if (failedIdentity === undefined) {
+        assertScopedRequestAuthorized(identity, liveScopedModels);
+      } else {
+        const replacement = replacementFloor(failedIdentity);
+        const expected = selectModelPreference(
+          liveScopedModels,
+          filteringEnabled(),
+          replacement.floor,
+          replacement.includeFloor,
+        );
+        if (expected !== identity)
+          throw new Error(
+            `Subagent ${JSON.stringify(options.path)} model scope or credentials changed before failover to ${identity}; expected ${expected}.`,
+          );
+      }
+      streamOptions?.signal?.throwIfAborted();
+      let responseStatus: number | undefined;
+      let retryAfter: string | undefined;
+      const evidence: unknown[] = [];
+      const previousOnResponse = streamOptions?.onResponse;
+      const previousOnProviderStreamEvent = streamOptions?.onProviderStreamEvent;
+      const baseOptions = streamOptions as
+        | (SimpleStreamOptions & {
+            transformHeaders?: unknown;
+          })
+        | undefined;
+      // Agent-loop options contain the failed provider's key/auth metadata. ModelRuntime resolves
+      // replacement auth itself; never forward the old provider's credentials across a provider.
+      const providerSafeOptions =
+        stickyEnabled() && priorProvider && priorProvider !== attemptModel.provider && baseOptions
+          ? (({
+              apiKey: _apiKey,
+              headers: _headers,
+              env: _env,
+              fetch: _fetch,
+              onPayload: _onPayload,
+              sessionId: _sessionId,
+              metadata: _metadata,
+              transport: _transport,
+              transformHeaders: _transform,
+              ...rest
+            }) => rest)(baseOptions)
+          : baseOptions;
+      const attemptOptions = {
+        ...providerSafeOptions,
+        onResponse: async (
+          response: Parameters<NonNullable<SimpleStreamOptions["onResponse"]>>[0],
+          model: Parameters<NonNullable<SimpleStreamOptions["onResponse"]>>[1],
+        ) => {
+          responseStatus = response.status;
+          retryAfter = response.headers["retry-after"] ?? response.headers["Retry-After"];
+          await previousOnResponse?.(response, model);
+        },
+        onProviderStreamEvent: async (
+          event: unknown,
+          model: Parameters<NonNullable<SimpleStreamOptions["onProviderStreamEvent"]>>[1],
+        ) => {
+          evidence.push(event);
+          await previousOnProviderStreamEvent?.(event, model);
+        },
+      } satisfies SimpleStreamOptions;
+      const stream = await streamFunction(attemptModel, context, attemptOptions);
+      commitPreferenceFloor(identity, failedIdentity !== undefined);
+      return {
+        stream,
+        status: () => responseStatus,
+        failure: () => ({ status: responseStatus, evidence, retryAfter }),
+      };
+    };
+    const resolveReplacement = async (
+      failedIdentity: string,
+      signal: AbortSignal | undefined,
+      selectSessionModel: boolean,
+    ) => {
+      for (let attempts = 0; attempts < 20; attempts++) {
+        signal?.throwIfAborted();
+        const liveScopedModels = normalizeScopedModels(getRootContext().scopedModels);
+        const selection = replacementFloor(failedIdentity);
+        const identity = selectModelPreference(
+          liveScopedModels,
+          filteringEnabled(),
+          selection.floor,
+          selection.includeFloor,
+        );
+        if (!identity) return undefined;
+        const { provider, id: replacementId } = parseModelIdentity(identity);
+        const replacement = await resolveRuntimeModel(provider, replacementId, liveScopedModels);
+        const validated = replacementFloor(failedIdentity);
+        const expected = selectModelPreference(
+          normalizeScopedModels(getRootContext().scopedModels),
+          filteringEnabled(),
+          validated.floor,
+          validated.includeFloor,
+        );
+        if (expected !== identity) continue;
+        if (selectSessionModel) await session.setModel(replacement);
+        const beforeRouting = replacementFloor(failedIdentity);
+        const currentExpected = selectModelPreference(
+          normalizeScopedModels(getRootContext().scopedModels),
+          filteringEnabled(),
+          beforeRouting.floor,
+          beforeRouting.includeFloor,
+        );
+        if (currentExpected === identity) return replacement;
+      }
+      throw new Error(
+        `Subagent ${JSON.stringify(options.path)} model scope or credentials kept changing while selecting a failover; retry the turn.`,
+      );
+    };
+    const alignStickyRequest = async (requestModel: Model<any>, signal?: AbortSignal) => {
+      if (!stickyEnabled() || !modelPreferences) return requestModel;
+      let selected = requestModel;
+      for (let attempts = 0; attempts < 20; attempts++) {
+        signal?.throwIfAborted();
+        const liveScopedModels = normalizeScopedModels(getRootContext().scopedModels);
+        const expected = selectModelPreference(liveScopedModels, filteringEnabled());
+        if (!expected) return selected;
+        if (modelIdentity(selected) === expected) return selected;
+        const { provider, id } = parseModelIdentity(expected);
+        const replacement = await resolveRuntimeModel(provider, id, liveScopedModels);
+        if (
+          selectModelPreference(
+            normalizeScopedModels(getRootContext().scopedModels),
+            filteringEnabled(),
+          ) !== expected
+        )
+          continue;
+        await session.setModel(replacement);
+        selected = replacement;
+      }
+      throw new Error(
+        `Subagent ${JSON.stringify(options.path)} model scope or sticky floor kept changing before routing; retry the turn.`,
+      );
+    };
+    const isAuxiliaryRequest = (context: TranscriptContext) =>
+      context.messages.some(
+        (message) =>
+          message.role === "system" &&
+          (typeof message.content === "string"
+            ? message.content.startsWith("You are a context summarization assistant.")
+            : message.content.some(
+                (block) =>
+                  block.type === "text" &&
+                  block.text.startsWith("You are a context summarization assistant."),
+              )),
+      );
+    session.agent.streamFunction = async (requestModel, context, streamOptions) => {
+      // Compaction and branch-summary requests are auxiliary and must never acquire ladder replay.
+      if (stickyEnabled() && isAuxiliaryRequest(context))
+        return streamFunction(requestModel, context, streamOptions);
+      const alignedModel = await alignStickyRequest(requestModel, streamOptions?.signal);
+      assertScopedRequestAuthorized(
+        modelIdentity(alignedModel),
+        normalizeScopedModels(getRootContext().scopedModels),
+      );
+      if (modelPreferences === undefined)
+        return streamFunction(alignedModel, context, streamOptions);
+      streamOptions?.signal?.throwIfAborted();
+      const first = await startModelAttempt(alignedModel, context, streamOptions);
+      const outer = createAssistantMessageEventStream();
+      let attemptModel = alignedModel;
+      void (async () => {
+        let attempt = first;
+        for (;;) {
+          let retryEvent: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
+          let generationStarted = false;
+          for await (const event of attempt.stream) {
+            if (event.type === "error") {
+              const legacyEligible = isRoutableProviderFailure(event.error, attempt.status());
+              const stickyEligible =
+                stickyEnabled() &&
+                isModelFailureFallthroughEligible(
+                  event.error,
+                  attemptModel.provider,
+                  attempt.failure(),
+                );
+              if (stickyEnabled() && generationStarted) {
+                if (stickyEligible) {
+                  const failed = modelIdentity(attemptModel);
+                  try {
+                    const replacement = await resolveReplacement(
+                      failed,
+                      streamOptions?.signal,
+                      false,
+                    );
+                    if (replacement && stickyKey && modelPreferences)
+                      modelFailureState.advance(
+                        stickyKey,
+                        modelPreferences,
+                        failed,
+                        modelIdentity(replacement),
+                      );
+                  } catch {
+                    // Attribution is allowed to affect future routing only; never replace this event.
+                  }
+                }
+                // Managed ladders own post-start failure handling. Mark the SDK event so its
+                // turn-level retry cannot replay this prompt, even for a legacy-routable 429
+                // that is deliberately nonsticky.
+                noAutoReplay.add(event.error);
+                outer.push(event);
+                return;
+              }
+              if (!streamOptions?.signal?.aborted && (stickyEligible || legacyEligible)) {
+                if (
+                  !generationStarted &&
+                  (stickyEligible || (!stickyEnabled() && legacyEligible))
+                ) {
+                  retryEvent = event;
+                  break;
+                }
+              }
+            }
+            generationStarted = true;
+            outer.push(event);
+          }
+          if (!retryEvent) return;
+          const failedIdentity = modelIdentity(attemptModel);
+          let replacement: Model<any> | undefined;
+          try {
+            replacement = await resolveReplacement(failedIdentity, streamOptions?.signal, true);
+          } catch {
+            outer.push(retryEvent);
+            return;
+          }
+          if (!replacement) {
+            outer.push(retryEvent);
+            return;
+          }
+          const replacementIdentity = modelIdentity(replacement);
+          if (
+            stickyEnabled() &&
+            stickyKey &&
+            modelPreferences &&
+            !modelFailureState.advance(
+              stickyKey,
+              modelPreferences,
+              failedIdentity,
+              replacementIdentity,
+            ) &&
+            sharedPreferenceFloor() &&
+            modelPreferences.indexOf(sharedPreferenceFloor()!) >
+              modelPreferences.indexOf(replacementIdentity)
+          ) {
+            outer.push(retryEvent);
+            return;
+          }
+          streamOptions?.signal?.throwIfAborted();
+          const priorProvider = attemptModel.provider;
+          attemptModel = replacement;
+          attempt = await startModelAttempt(
+            replacement,
+            context,
+            streamOptions,
+            failedIdentity,
+            priorProvider,
+          );
+        }
+      })().catch((error) => {
+        const message = streamRuntimeError(attemptModel, error);
+        outer.push({ type: "error", reason: "error", error: message });
+      });
+      return outer;
+    };
     const restoreAppends = mailbox.wrapAppends(emitCheckpoint);
     const ensurePersistedSession = () => {
       if (session.sessionFile && existsSync(session.sessionFile)) return;
       sessionManager.appendMessage(buildBootstrapMessage());
       emit("activity", BOOTSTRAP_MESSAGE);
     };
+    // agent_end is the low-level run drain, not necessarily SDK settlement: agent_end
+    // handlers may enqueue work for a fresh core run. Close admission when the SDK publishes
+    // that event after its extension handlers, and reopen on the next agent_start.
+    let acceptingFollowUps = true;
+    const continueAgent = session.agent.continue.bind(session.agent);
+    session.agent.continue = async () => {
+      acceptingFollowUps = true;
+      await continueAgent();
+    };
     const queueAccepted = async (kind: "steer" | "followUp", content: string) => {
-      assertCurrentModelAuthorized();
+      if (kind === "followUp" && !acceptingFollowUps) return false;
+      if (stickyEnabled()) await enforceScopedModelPolicy();
+      else assertCurrentModelAuthorized();
       ensurePersistedSession();
       const accepted = mailbox.accept(kind, content);
       emitCheckpoint();
       if (kind === "followUp") session.agent.followUp(buildQueuedUserMessage(accepted));
       else session.agent.steer(buildQueuedUserMessage(accepted));
       mailbox.markEnqueued(accepted.id);
+      return true;
     };
     const resumePending = async () => {
       for (const accepted of mailbox.replayablePending()) {
@@ -845,7 +1342,9 @@ export function createDriverFactory(
     let disposed = false;
     let running = false;
     let aborted = false;
-    let baseline = session.messages.length;
+    // Compaction can replace session.messages during a prompt, invalidating any saved index.
+    const promptResult: { lastAssistant?: AssistantMessage } = {};
+    const getLastAssistant = () => promptResult.lastAssistant;
     // Subscribe after inherited/restored history is loaded; only new assistant events are counted.
     let settledInput = 0;
     let settledOutput = 0;
@@ -889,7 +1388,11 @@ export function createDriverFactory(
       session.messages.some((message) => message.role === "compactionSummary") ? 0 : inheritedCount,
     );
     const unsubscribe = session.subscribe((event) => {
+      if (event.type === "agent_start") acceptingFollowUps = true;
+      else if (event.type === "agent_end") acceptingFollowUps = false;
       transcript.accept(event);
+      if (running && event.type === "message_end" && event.message.role === "assistant")
+        promptResult.lastAssistant = event.message;
       if (event.type === "tool_execution_start")
         emit("activity", `Tool: ${event.toolName}`, toolArgumentSnippet(event.args));
       if (event.type === "tool_execution_end")
@@ -949,18 +1452,16 @@ export function createDriverFactory(
         assertOpen();
         if (running) throw new Error("Subagent is already running; use steer instead");
         running = true;
+        acceptingFollowUps = true;
         aborted = false;
-        baseline = session.messages.length;
+        promptResult.lastAssistant = undefined;
         finalOutput = "";
         try {
           await enforceScopedModelPolicy();
           await resumePending();
           await session.prompt(message, { expandPromptTemplates: false });
           await session.waitForIdle();
-          const last = session.messages
-            .slice(baseline)
-            .filter((msg) => msg.role === "assistant")
-            .at(-1);
+          const last = getLastAssistant();
           if (aborted || last?.stopReason === "aborted") throw new Error("Subagent run aborted");
           if (last?.stopReason === "error")
             throw new Error(last.errorMessage || "Subagent model failed");
@@ -974,6 +1475,7 @@ export function createDriverFactory(
           throw error;
         } finally {
           updateResolved();
+          acceptingFollowUps = false;
           running = false;
         }
       },
@@ -981,8 +1483,37 @@ export function createDriverFactory(
         assertOpen();
         await queueAccepted("steer", message);
       },
+      async followUp(message) {
+        assertOpen();
+        return queueAccepted("followUp", message);
+      },
       snapshot() {
         return structuredClone(session.messages);
+      },
+      contextEntries() {
+        return inheritedContextEntries(sessionManager.getBranch());
+      },
+      history() {
+        return readHistory(sessionManager.getBranch());
+      },
+      historyAnchor() {
+        return sessionManager.getLeafId();
+      },
+      appendHistory(observation, anchor) {
+        const branch = sessionManager.getBranch();
+        // A completion from an abandoned branch must never leak into the current one.
+        if (!anchor || !branch.some((entry) => entry.id === anchor)) return false;
+        const last = readHistory(branch).observations.at(-1);
+        if (
+          last &&
+          last.path === observation.path &&
+          last.run === observation.run &&
+          last.text === observation.text
+        )
+          return true;
+        sessionManager.appendCustomEntry(HISTORY_ENTRY, observation);
+        emitCheckpoint();
+        return true;
       },
       observeTranscript(listener) {
         assertOpen();

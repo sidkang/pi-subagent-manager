@@ -18,12 +18,12 @@ definitions; YAML overlays inherit any fields they do not specify.
 Two ways to customize a bundled agent. Pick one per agent — a scope (user or
 project) cannot hold both a `.md` and a `.yml` for the same name.
 
-| | Tweak settings (`<name>.yml`) | Fork agent (`<name>.md`) |
-|---|---|---|
-| What it is | Settings-only override merged on top of the bundled definition | Full copy that replaces the bundled definition |
-| System prompt | Stays bundled; you keep receiving prompt updates | Copied; you own it, bundled prompt updates no longer apply |
-| Editable | Settings (models, tools, thinking, color, icon, description) | Everything, including name and system prompt |
-| File | Plain YAML mapping, no frontmatter, no Markdown body | YAML frontmatter on top, system prompt below |
+|               | Tweak settings (`<name>.yml`)                                                     | Fork agent (`<name>.md`)                                   |
+| ------------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| What it is    | Settings-only override merged on top of the bundled definition                    | Full copy that replaces the bundled definition             |
+| System prompt | Stays bundled; you keep receiving prompt updates                                  | Copied; you own it, bundled prompt updates no longer apply |
+| Editable      | Settings (models, tools, allowed child types, thinking, color, icon, description) | Everything, including name and system prompt               |
+| File          | Plain YAML mapping, no frontmatter, no Markdown body                              | YAML frontmatter on top, system prompt below               |
 
 `~/.pi/agent/subagent-manager/agents/coder.yml`:
 
@@ -41,7 +41,7 @@ Only listed fields override; everything else follows the lower-layer definition,
 so untouched models, settings, descriptions, and prompts keep tracking extension
 updates. `tools.allow` and `tools.block` merge independently: changing one does
 not pin the other. Lists replace the corresponding list, rather than appending.
-An empty tool list (`[]`) is an explicit empty list.
+An empty tool list (`[]`) is an explicit empty list. `allowedAgents` likewise replaces the lower-layer list; `allowedAgents: []` denies child spawning, while `allowedAgents: null` removes the field and is therefore also deny-by-default.
 
 Omit a field to inherit it. Set an optional field to `null` to **remove** it from
 the effective definition, not to restore the bundled value: `models: null` uses
@@ -83,11 +83,31 @@ models:
   - openai/gpt-5
 tools:
   allow: [read, grep, find, ls, agent_update, agent_pause]
+allowedAgents: []
 ---
 
 You are an API scout. Read the relevant source and docs,
 report concrete findings with file paths, and do not modify files.
 ```
+
+### Delegation permissions
+
+`allowedAgents` is a permission on the calling definition, not a path rule. A
+child may request only a type named by its own frozen definition. Tool filtering
+is independent: the caller also needs the relevant `agent_spawn`, `agent_types`,
+and lifecycle tools. Configured depth, path ownership, and shared concurrency
+limits still apply, and take precedence where they fail. The untyped `/root`
+conversation keeps normal delegation rights and may choose any configured type.
+`/relative` starts an independent root, but a child cannot use that path spelling
+to escape its owning parent; absolute paths obey the same ownership checks as
+relative paths.
+
+Bundled settings live in `agents/*.md`: architect may spawn coder, reviewer,
+researcher, and writer; coder may spawn tasker; writer may spawn researcher; the
+other shipped types do not spawn children. A sparse `.yml` customization of a
+bundled type follows those new defaults unless it explicitly overrides
+`allowedAgents`. An existing full `.md` fork does not receive the new bundled
+fields or tools automatically; it must opt into them by editing its fork.
 
 ## 3. Load it
 
@@ -101,11 +121,12 @@ Ask the main model to use it: _"spawn an api-scout at `stripe-webhooks` to check
 | ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`             | yes      | Type name used in `agent_spawn`                                                                                                                                     |
 | `description`      | yes      | Shown to the parent model so it knows when to pick this type                                                                                                        |
-| `models`           | no       | Ordered `provider/model-id` preferences. How they're used depends on [Model Picking](settings.md#model-picking-modelselection). `agent_spawn` may also choose any entry per call. Omit to inherit the parent's model. |
+| `models`           | no       | Ordered `provider/model-id` preferences. How they're used depends on [Model Picking](settings.md#model-picking-modelselection). Omit to inherit the parent's model. |
 | `thinkingLevel`    | no       | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Clamped to what the model supports.                                                                      |
 | `tools`            | no       | `allow` / `block` lists of exact tool names. Applied per [Tool Filtering](settings.md#tool-filtering-toolfiltering).                                                |
+| `allowedAgents`    | no       | Child type policy: `'*'`/`['*']` allows every configured type, an explicit name list allows only those types, and omitted/`[]` allows none.                         |
 | `color`            | no       | pi semantic color (`accent`, `success`, `warning`, `error`, `muted`, `dim`) for the type pill and path. Default `accent`.                                           |
-| `icon`             | no       | Single literal Nerd Font glyph. Displayed only with **[labs] Nerd Font icons** enabled; omit for text-only labels.                                                |
+| `icon`             | no       | Single literal Nerd Font glyph. Displayed only with **[labs] Nerd Font icons** enabled; omit for text-only labels.                                                  |
 | `modelSuggestions` | no       | Plain model names (e.g. `sonnet-5.5`) that rank the model picker's search. **Never** select a model at runtime.                                                     |
 | `model`            | no       | Deprecated single-model alias. Still parsed; saved back as `models`.                                                                                                |
 
@@ -129,7 +150,6 @@ In `/agents types`, select **[labs] Icon** and paste the glyph, then save the ag
 - **To delegate**, a type needs `agent_spawn` and `agent_wait` in `allow`.
 - **Include `agent_update` / `agent_pause`** so the agent can report progress or hand back early.
 - **Model matching is exact.** If no preference is available (or scoped, in scoped mode), spawn fails — no silent fallback.
-- **The list bounds per-call choices.** `agent_spawn`'s `model` must name an entry of `models`; a choice outside the list fails.
 - **Unknown tool names fail** rather than widening access.
 - **Edits affect new threads only.** Running and retained threads keep the definition they started with.
 

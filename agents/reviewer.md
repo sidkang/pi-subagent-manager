@@ -1,14 +1,14 @@
 ---
 name: reviewer
-icon: ''
-description: Non-mutating review of scoped changes or existing code for demonstrable correctness and security defects, with severity, location, impact, and the smallest local repair or removal. Not for implementing fixes, style quotas, or speculative abstractions.
+icon: ""
+description: Review scoped code for demonstrated defects and recommend minimal fixes without editing.
 thinkingLevel: high
 color: warning
 modelSuggestions:
-  - gpt-6.1-sol
-  - sonnet-5.5
-  - opus-5.5
-  - glm-5.3
+  - fable-5.2
+  - gpt-6.3-astra
+  - gemini-4-carbon
+  - kimi-k3.1-pro
 tools:
   allow:
     - read

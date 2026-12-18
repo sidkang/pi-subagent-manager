@@ -114,6 +114,24 @@ test("tool argument snippets are single-line, bounded hints", () => {
   assert.equal(toolArgumentSnippet(cyclic), undefined);
 });
 
+test("summary receives the activity sampled when its request started", async (t) => {
+  const sampled: ThreadActivity[] = [];
+  const { summarizer, calls } = harness(t, {
+    apply: (_path, _run, _summary, input) => {
+      sampled.push(input);
+      return true;
+    },
+  });
+  const first = activity("/root/a", 1, "first");
+  summarizer.notify(first);
+  t.mock.timers.tick(1500);
+  await flush();
+  summarizer.notify(activity("/root/a", 1, "second"));
+  calls[0]!.resolve("Working");
+  await flush();
+  assert.deepEqual(sampled, [first]);
+});
+
 test("a burst of activity coalesces into one call using the newest activity", async (t) => {
   const { summarizer, calls, applied } = harness(t);
   for (let i = 1; i <= 5; i++) summarizer.notify(activity("/root/a", 1, `Tool: step-${i}`));
@@ -441,7 +459,7 @@ const assistant = (patch: Record<string, unknown>) => ({
 
 test("completer issues one tool-less streamSimple call with the abort signal and returns text", async () => {
   const mini = model("openai", "gpt-5-mini");
-  const { ctx, calls } = fakeContext({
+  const { ctx, calls, sessionManager } = fakeContext({
     available: [mini],
     stream: () => ({
       result: async () =>
@@ -468,7 +486,152 @@ test("completer issues one tool-less streamSimple call with the abort signal and
   assert.equal(context.messages.length, 1);
   assert.deepEqual(context.messages[0].content, [{ type: "text", text: "USER" }]);
   assert.equal(options.signal, controller.signal);
+  assert.equal(options.reasoning, "low", "housekeeping uses the low default");
   assert.ok(options.maxTokens > 0 && options.maxTokens <= 200);
+  assert.equal(
+    options.sessionId,
+    sessionManager.getSessionId(),
+    "providers need it for routing headers",
+  );
+});
+
+test("completer recovers finalized Responses text when only the aggregate terminal event is missing", async () => {
+  const luna = model("openai-codex", "gpt-6-luna", "openai-codex-responses");
+  const missingTerminal = "OpenAI Responses stream ended before a terminal response event";
+  const { ctx } = fakeContext({
+    available: [luna],
+    stream: () => ({
+      result: async () =>
+        assistant({
+          stopReason: "error",
+          errorMessage: missingTerminal,
+          content: [
+            {
+              type: "thinking",
+              thinking: "summarize the activity",
+              thinkingSignature: '{"type":"reasoning","id":"rs_1"}',
+            },
+            {
+              type: "text",
+              text: "Reviewing the stream parser",
+              textSignature: '{"v":1,"id":"msg_1","phase":"final_answer"}',
+            },
+          ],
+        }),
+    }),
+  });
+
+  assert.equal(
+    await createHousekeepingCompleter(
+      () => ctx,
+      () => "openai-codex/gpt-6-luna",
+    )({ system: "", user: "" }, new AbortController().signal),
+    "Reviewing the stream parser",
+  );
+});
+
+test("completer does not recover partial Responses output or unrelated failures", async () => {
+  const missingTerminal = "OpenAI Responses stream ended before a terminal response event";
+  const cases = [
+    {
+      api: "openai-codex-responses",
+      response: assistant({
+        stopReason: "error",
+        errorMessage: missingTerminal,
+        content: [{ type: "text", text: "Reviewing a partial" }],
+      }),
+    },
+    {
+      api: "openai-codex-responses",
+      response: assistant({
+        stopReason: "error",
+        errorMessage: "Codex response failed: invalid_request",
+        content: [
+          {
+            type: "text",
+            text: "Looks complete",
+            textSignature: '{"v":1,"id":"msg_1"}',
+          },
+        ],
+      }),
+    },
+    {
+      api: "openai-completions",
+      response: assistant({
+        stopReason: "error",
+        errorMessage: missingTerminal,
+        content: [
+          {
+            type: "text",
+            text: "Looks complete",
+            textSignature: '{"v":1,"id":"msg_1"}',
+          },
+        ],
+      }),
+    },
+    {
+      api: "openai-codex-responses",
+      response: assistant({
+        stopReason: "aborted",
+        content: [
+          {
+            type: "text",
+            text: "Looks complete",
+            textSignature: '{"v":1,"id":"msg_1"}',
+          },
+        ],
+      }),
+    },
+    {
+      api: "openai-codex-responses",
+      response: assistant({
+        stopReason: "error",
+        errorMessage: missingTerminal,
+        content: [
+          {
+            type: "text",
+            text: "Looks complete",
+            textSignature: '{"v":1,"id":"msg_1"}',
+          },
+          { type: "toolCall", id: "call_1", name: "bash", arguments: {} },
+        ],
+      }),
+    },
+  ];
+
+  for (const { api, response } of cases) {
+    const selected = model("provider", "model", api);
+    const { ctx } = fakeContext({
+      available: [selected],
+      stream: () => ({ result: async () => response }),
+    });
+    await assert.rejects(
+      createHousekeepingCompleter(
+        () => ctx,
+        () => "provider/model",
+      )({ system: "", user: "" }, new AbortController().signal),
+    );
+  }
+});
+
+test("completer forwards the configured housekeeping thinking level", async () => {
+  const mini = model("openai", "gpt-5-mini");
+  const { ctx, calls } = fakeContext({
+    available: [mini],
+    stream: () => ({ result: async () => assistant({ content: [] }) }),
+  });
+  let level = "xhigh" as "off" | "xhigh";
+  const complete = createHousekeepingCompleter(
+    () => ctx,
+    () => "openai/gpt-5-mini",
+    undefined,
+    () => level,
+  );
+  await complete({ system: "", user: "" }, new AbortController().signal);
+  assert.equal((calls[0] as [unknown, unknown, { reasoning?: string }])[2].reasoning, "xhigh");
+  level = "off";
+  await complete({ system: "", user: "" }, new AbortController().signal);
+  assert.equal((calls[1] as [unknown, unknown, { reasoning?: string }])[2].reasoning, undefined);
 });
 
 test("completer rejects without a session, unavailable model, or provider error/abort", async () => {
@@ -751,7 +914,10 @@ test("manager offers bounded recent activity with detail and a per-run id", asyn
   driver.options.onEvent({ kind: "activity", text: "Tool: bash", detail: "npm test" });
   driver.options.onEvent({ kind: "error", text: "Tool bash: failed" });
   assert.equal(seen.length, 2);
-  assert.deepEqual(seen[1], {
+  const { at, anchor, ...observation } = seen[1]!;
+  assert.equal(typeof at, "number");
+  assert.equal(anchor, undefined);
+  assert.deepEqual(observation, {
     path: "/root/w",
     type: "worker",
     task: "Fix the flaky test",

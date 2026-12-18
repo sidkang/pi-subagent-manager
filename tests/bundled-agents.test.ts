@@ -81,6 +81,7 @@ test("bundled agents load cleanly, resolve their tools, and carry only advisory 
   for (const type of store.list()) {
     assert.equal(type.source, "bundled");
     assert.ok(type.description.trim() && type.systemPrompt.trim(), type.name);
+    assert.ok(type.description.length <= 160, `${type.name} description should stay compact`);
     assert.ok(type.thinkingLevel, `${type.name} sets a thinking level`);
     const { source: _source, ...withoutSource } = type;
     assert.deepEqual(
@@ -88,14 +89,24 @@ test("bundled agents load cleanly, resolve their tools, and carry only advisory 
       withoutSource,
     );
 
-    // Tool policy is an explicit allow-list that resolves against real tools; only architect delegates.
+    // Delegating definitions expose the controls matching their allowedAgents policy.
     const allow = type.tools?.allow ?? [];
     assert.deepEqual(Object.keys(type.tools ?? {}), ["allow"]);
     assert.deepEqual(selectTools(type.tools, available).sort(), [...allow].sort());
     assert.ok(allow.includes("agent_update") && allow.includes("agent_pause"), type.name);
     assert.deepEqual(
       allow.filter((name) => DELEGATION.includes(name)).sort(),
-      type.name === "architect" ? [...DELEGATION].sort() : [],
+      ["architect", "coder", "writer"].includes(type.name) ? [...DELEGATION].sort() : [],
+    );
+    assert.deepEqual(
+      type.allowedAgents,
+      type.name === "architect"
+        ? ["coder", "reviewer", "researcher", "writer"]
+        : type.name === "coder"
+          ? ["tasker"]
+          : type.name === "writer"
+            ? ["researcher"]
+            : undefined,
     );
 
     // Suggestions are display aliases, never model pins, and never affect selection.
@@ -105,7 +116,10 @@ test("bundled agents load cleanly, resolve their tools, and carry only advisory 
       suggestions.every((alias) => !alias.includes("/")),
       type.name,
     );
-    assert.ok(suggestions.every((alias) => /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/.test(alias)), type.name);
+    assert.ok(
+      suggestions.every((alias) => /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/.test(alias)),
+      type.name,
+    );
     assert.equal(type.models, undefined);
     const eligible = suggestions.map((id) => ({ model: { provider: "advisory", id } }));
     assert.equal(selectPreferredModel(type, eligible), undefined);
@@ -113,23 +127,97 @@ test("bundled agents load cleanly, resolve their tools, and carry only advisory 
   assert.equal(new Set(store.list().map((type) => type.systemPrompt)).size, NAMES.length);
 });
 
-test("researcher is non-delegating; tasker stays cheap-first", (t) => {
+test("bundled roles keep the requested generic model suggestions in order", (t) => {
   const store = new ConfigStore(fixture(t));
   const researcher = store.get("researcher");
   assert.deepEqual(researcher.tools?.allow, [
-    "read", "bash", "grep", "find", "ls", "agent_update", "agent_pause",
+    "read",
+    "bash",
+    "grep",
+    "find",
+    "ls",
+    "agent_update",
+    "agent_pause",
   ]);
-  assert.equal(researcher.thinkingLevel, "high");
+  assert.equal(researcher.thinkingLevel, "medium");
   assert.deepEqual(store.get("architect").modelSuggestions, [
-    "opus-5.5", "gpt-6-astra", "fable-5.1", "kimi-k3",
+    "opus-5.5",
+    "fable-5.2",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gpt-6.3-astra",
+    "glm-5.4",
+    "kimi-k3.1-pro",
   ]);
   assert.deepEqual(researcher.modelSuggestions, [
-    "gemini-4-argon", "gpt-5.6-sol", "muse-spark-1.3", "sonnet-5.5",
+    "sonnet-5.5",
+    "gpt-6.1-terra",
+    "gemini-4-hydrogen",
+    "deepseek-v4.1-flash-1017",
   ]);
-  assert.ok(store.get("writer").modelSuggestions?.includes("gemini-4-argon"));
+  assert.deepEqual(store.get("writer").modelSuggestions, [
+    "opus-5.5",
+    "gemini-4-carbon",
+    "gpt-6.3-astra",
+    "kimi-k3.1-pro",
+  ]);
+  assert.deepEqual(store.get("reviewer").modelSuggestions, [
+    "fable-5.2",
+    "gpt-6.3-astra",
+    "gemini-4-carbon",
+    "kimi-k3.1-pro",
+  ]);
   assert.equal(store.get("tasker").thinkingLevel, "low");
-  assert.equal(store.get("tasker").modelSuggestions?.[0], "gpt-6-luna");
-  assert.ok(!store.get("tasker").modelSuggestions?.includes("sonnet-5.5"));
+  assert.deepEqual(store.get("tasker").modelSuggestions, [
+    "haiku-5.5",
+    "gpt-6-luna",
+    "gemini-4-hydrogen",
+    "deepseek-v4.1-flash-1017",
+    "muse-ember-1.1",
+    "qwen4-35b-a3b",
+  ]);
+  assert.equal(store.get("coder").thinkingLevel, "high");
+  assert.deepEqual(store.get("coder").modelSuggestions, [
+    "sonnet-5.5",
+    "gpt-6.2-sol",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "glm-5.3-flash",
+    "deepseek-v4.1-flash-1017",
+  ]);
+});
+
+test("bundled routing distinguishes bounded tasks from complex implementation", (t) => {
+  const store = new ConfigStore(fixture(t));
+  const tasker = store.get("tasker");
+  assert.match(tasker.description, /primary.*routine|routine.*primary/i);
+  assert.match(tasker.description, /secondary.*bounded coding/i);
+  for (const term of [
+    /routine logistical operations/i,
+    /coding/i,
+    /script/i,
+    /SQL/i,
+    /git/i,
+    /cleanup/i,
+  ]) {
+    assert.match(tasker.systemPrompt, term);
+  }
+  assert.match(tasker.systemPrompt, /exact targets/i);
+  assert.match(tasker.systemPrompt, /unrelated files.*user work.*broad or unapproved deletion/i);
+  assert.match(tasker.systemPrompt, /verify the result/i);
+  assert.match(store.get("coder").description, /complex.*sustained|sustained.*coding/i);
+  assert.match(store.get("coder").systemPrompt, /delegate bounded coding.*tasker.*depth permit/i);
+  assert.match(
+    store.get("coder").systemPrompt,
+    /maximum depth.*complete the bounded work yourself/i,
+  );
+  assert.match(store.get("architect").systemPrompt, /route implementation through coder/i);
+  assert.match(
+    store.get("architect").systemPrompt,
+    /Coder may delegate bounded subwork to tasker only when the configured depth permits/i,
+  );
+  assert.match(store.get("architect").systemPrompt, /Temporary plan or handoff artifacts/i);
+  assert.ok(store.get("architect").tools?.allow?.includes("write"));
 });
 
 test("a missing bundled directory disables packaged defaults without dropping user agents", (t) => {

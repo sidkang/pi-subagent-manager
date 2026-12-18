@@ -78,6 +78,39 @@ test("parse/serialize round-trips fields, canonicalizes legacy model, and drops 
   assert.deepEqual(parseAgentType(serialized), { ...definition, models: ["provider/model"] });
 });
 
+test("allowedAgents parses wildcard, list, and empty policies with strict names", () => {
+  assert.deepEqual(parseAgentType(markdown("allowedAgents: '*'\n")).allowedAgents, ["*"]);
+  assert.deepEqual(parseAgentType(markdown("allowedAgents: [coder, reviewer-2]\n")).allowedAgents, [
+    "coder",
+    "reviewer-2",
+  ]);
+  assert.deepEqual(parseAgentType(markdown("allowedAgents: []\n")).allowedAgents, []);
+  assert.equal(parseAgentType(markdown()).allowedAgents, undefined);
+  assert.deepEqual(
+    parseAgentType(serializeAgentType({ ...definition, allowedAgents: ["coder"] })).allowedAgents,
+    ["coder"],
+  );
+  for (const extra of [
+    "allowedAgents: coder\n",
+    "allowedAgents: [coder, coder]\n",
+    "allowedAgents: ['*', coder]\n",
+    "allowedAgents: [../escape]\n",
+  ])
+    assert.throws(() => parseAgentType(markdown(extra)), /allowedAgents/);
+});
+
+test("allowedAgents settings inherit, override, and explicitly clear", () => {
+  const base = { ...definition, allowedAgents: ["coder"] };
+  assert.deepEqual(mergeAgentSettings(base, {}).allowedAgents, ["coder"]);
+  assert.deepEqual(mergeAgentSettings(base, { allowedAgents: ["researcher"] }).allowedAgents, [
+    "researcher",
+  ]);
+  assert.equal(mergeAgentSettings(base, { allowedAgents: null }).allowedAgents, undefined);
+  assert.deepEqual(parseAgentSettings("allowedAgents: '*'\n").allowedAgents, ["*"]);
+  assert.deepEqual(parseAgentSettings("allowedAgents: []\n").allowedAgents, []);
+  assert.equal(parseAgentSettings("allowedAgents: null\n").allowedAgents, null);
+});
+
 test("parser rejects malformed frontmatter and invalid field values", () => {
   for (const content of [
     "No frontmatter",
@@ -365,10 +398,7 @@ test("settings overrides parse, reject bodies, and round-trip sparse fields", ()
     "description: ''\n",
     "tools:\n  deny: [bash]\n",
   ])
-    assert.throws(
-      () => parseAgentSettings(content, "example.yml", "example"),
-      /example\.yml:/,
-    );
+    assert.throws(() => parseAgentSettings(content, "example.yml", "example"), /example\.yml:/);
 });
 
 test("merges keep unset fields on the base and null clears optional fields", () => {

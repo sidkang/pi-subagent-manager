@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { ThreadManager } from "../src/orch/manager.ts";
+import { agentTools } from "../src/orch/tools.ts";
+import { DEFAULT_MANAGER_SETTINGS } from "../src/prefs/settings.ts";
 import { TranscriptChannel } from "../src/orch/transcript.ts";
 import type {
   AgentDriver,
@@ -11,6 +13,7 @@ import type {
   SavedThread,
   SavedThreadView,
   ThreadEvent,
+  ThreadEviction,
   TranscriptSnapshot,
 } from "../src/types.ts";
 
@@ -21,7 +24,391 @@ const user = (text: string): AgentMessage => ({
 });
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const workerType: AgentType = { name: "worker", description: "test", systemPrompt: "child prompt" };
+const workerType: AgentType = {
+  name: "worker",
+  description: "test",
+  systemPrompt: "child prompt",
+  allowedAgents: ["*"],
+};
+
+test("pruner metadata follows the lexical snapshot and is isolated across descendants", async () => {
+  const rootEntries = [
+    { customType: "context-prune-index", data: { toolCalls: [{ id: "root" }] } },
+  ];
+  const { manager, drivers } = fixture({ rootContextEntries: () => rootEntries });
+  try {
+    await manager.spawn("/root", {
+      path: "/root/parent",
+      type: "worker",
+      task: "work",
+      wait: false,
+    });
+    await tick();
+    const parent = drivers.get("/root/parent")!;
+    assert.deepEqual(parent.options.inheritedContextEntries, rootEntries);
+    const childEntries = structuredClone(rootEntries);
+    childEntries.push({
+      customType: "context-prune-index",
+      data: { toolCalls: [{ id: "child" }] },
+    });
+    parent.driver.contextEntries = () => childEntries;
+    await manager.spawn("/root/parent", {
+      path: "/root/parent/child",
+      type: "worker",
+      task: "work",
+      wait: false,
+    });
+    childEntries[0]!.data.toolCalls[0]!.id = "mutated";
+    await tick();
+    const inherited = drivers.get("/root/parent/child")!.options.inheritedContextEntries!;
+    assert.equal((inherited[0]!.data as (typeof rootEntries)[0]["data"]).toolCalls[0]!.id, "root");
+    assert.equal(inherited.length, 2);
+    assert.equal(rootEntries.length, 1);
+    await manager.spawn("/root", {
+      path: "/independent",
+      type: "worker",
+      task: "work",
+      wait: false,
+    });
+    await tick();
+    assert.deepEqual(drivers.get("/independent")!.options.inheritedContextEntries, []);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("compact forks use frozen lexical journals, never transcript or prune metadata", async () => {
+  const rootHistory = {
+    version: 1 as const,
+    observations: [{ path: "/root", run: 1, at: 1, text: "Reading files" }],
+    omitted: 0,
+  };
+  const { manager, drivers } = fixture({
+    forkHistorySummaries: true,
+    rootHistory: () => rootHistory,
+    rootContextEntries: () => [{ customType: "context-prune-index", data: "secret" }],
+  });
+  try {
+    await manager.spawn("/root", {
+      path: "/root/parent",
+      type: "worker",
+      task: "work",
+      wait: false,
+    });
+    rootHistory.observations.push({ path: "/root", run: 1, at: 2, text: "Later work" });
+    await tick();
+    const parent = drivers.get("/root/parent")!;
+    assert.equal(parent.options.inherited.length, 1);
+    assert.match(JSON.stringify(parent.options.inherited), /Reading files/);
+    assert.doesNotMatch(JSON.stringify(parent.options.inherited), /root context|Later work/);
+    assert.deepEqual(
+      parent.options.inheritedContextEntries?.map((entry) => entry.customType),
+      ["subagent-history-capsule"],
+    );
+    const inherited = parent.options.inheritedContextEntries![0]!.data as typeof rootHistory;
+    parent.driver.history = () => ({
+      ...inherited,
+      observations: [
+        ...inherited.observations,
+        { path: "/root/parent", run: 1, at: 3, text: "Editing files" },
+      ],
+    });
+    parent.messages.push(user("raw parent secret"));
+    await manager.spawn("/root/parent", {
+      path: "/root/parent/child",
+      type: "worker",
+      task: "work",
+      wait: false,
+    });
+    await manager.spawn("/root", { path: "/fresh", type: "worker", task: "work", wait: false });
+    await tick();
+    const nested = drivers.get("/root/parent/child")!.options;
+    assert.match(JSON.stringify(nested.inherited), /Reading files/);
+    assert.match(JSON.stringify(nested.inherited), /Editing files/);
+    assert.doesNotMatch(JSON.stringify(nested.inherited), /raw parent secret|Later work/);
+    assert.deepEqual(
+      nested.inheritedContextEntries?.map((entry) => entry.customType),
+      ["subagent-history-capsule"],
+    );
+    assert.deepEqual(drivers.get("/fresh")!.options.inherited, []);
+    assert.deepEqual(drivers.get("/fresh")!.options.inheritedContextEntries, []);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("accepted sampled activity journals without requiring a live display label", async () => {
+  let sample: import("../src/types.ts").ThreadActivity | undefined;
+  const { manager, drivers } = fixture({
+    forkHistorySummaries: true,
+    housekeepingEnabled: false,
+    onActivity: (activity) => {
+      sample = activity;
+    },
+  });
+  try {
+    await manager.spawn("/root", { path: "worker", type: "worker", task: "work", wait: false });
+    await tick();
+    const worker = drivers.get("/root/worker")!;
+    const appended: unknown[] = [];
+    worker.driver.historyAnchor = () => "anchor";
+    worker.driver.appendHistory = (observation, anchor) => {
+      appended.push({ observation, anchor });
+      return true;
+    };
+    worker.options.onEvent({ kind: "activity", text: "Reading" });
+    assert.ok(sample);
+    assert.equal(manager.setSummary(sample.path, sample.run, "Reading notes", sample), true);
+    assert.deepEqual(appended, [
+      {
+        observation: { path: sample.path, run: sample.run, at: sample.at, text: "Reading notes" },
+        anchor: "anchor",
+      },
+    ]);
+    assert.equal(manager.get("/root/worker").summary, undefined);
+    assert.equal(manager.setSummary(sample.path, sample.run + 1, "Stale", sample), false);
+    assert.equal(appended.length, 1);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("driver delegation capability follows depth for nested and independent roots", async () => {
+  for (const rootPath of ["/root/task", "/task"]) {
+    const { manager, drivers } = fixture({ maxLevels: 3 });
+    try {
+      await manager.spawn("/root", { path: rootPath, type: "worker", task: "work", wait: false });
+      await tick();
+      assert.equal(drivers.get(rootPath)!.options.canSpawnChildren, true);
+      const childPath = `${rootPath}/child`;
+      await manager.spawn(rootPath, { path: childPath, type: "worker", task: "work", wait: false });
+      await tick();
+      assert.equal(drivers.get(childPath)!.options.canSpawnChildren, false);
+      await assert.rejects(
+        manager.spawn(childPath, {
+          path: `${childPath}/grandchild`,
+          type: "worker",
+          task: "work",
+          wait: false,
+        }),
+        /Agent depth limit reached/,
+      );
+    } finally {
+      await manager.shutdown();
+    }
+  }
+});
+
+test("caller definition policy controls discovery and every relative, absolute and independent-root spawn", async (t) => {
+  const definitions = new Map<string, AgentType>([
+    ["coordinator", { ...workerType, name: "coordinator", allowedAgents: ["tasker"] }],
+    ["tasker", { ...workerType, name: "tasker", allowedAgents: [] }],
+    ["reviewer", { ...workerType, name: "reviewer", allowedAgents: undefined }],
+  ]);
+  const { manager } = fixture({
+    maxLevels: 3,
+    getType: (name) => {
+      const type = definitions.get(name);
+      if (!type) throw new Error(`Unknown ${name}`);
+      return structuredClone(type);
+    },
+  });
+  t.after(() => manager.shutdown());
+
+  const configured = [...definitions.values()];
+  await manager.spawn("/root", {
+    path: "/root/coordinator",
+    type: "coordinator",
+    task: "route",
+    wait: false,
+  });
+  assert.deepEqual(
+    manager.allowedTypes("/root", configured).map((type) => type.name),
+    ["coordinator", "tasker", "reviewer"],
+  );
+  assert.deepEqual(
+    manager.allowedTypes("/root/coordinator", configured).map((type) => type.name),
+    ["tasker"],
+  );
+
+  await manager.scope("/root/coordinator").spawn({
+    path: "relative-tasker",
+    type: "tasker",
+    task: "allowed relative child",
+    wait: false,
+  });
+  await manager.scope("/root/coordinator").spawn({
+    path: "/root/coordinator/absolute-tasker",
+    type: "tasker",
+    task: "allowed absolute child",
+    wait: false,
+  });
+  await assert.rejects(
+    manager.scope("/root/coordinator").spawn({
+      path: "review",
+      type: "reviewer",
+      task: "not allowed",
+      wait: false,
+    }),
+    /coordinator is not allowed to spawn child type reviewer/,
+  );
+  await assert.rejects(
+    manager.scope("/root/coordinator").spawn({
+      path: "/independent",
+      type: "tasker",
+      task: "no independent escape",
+      wait: false,
+    }),
+    /may address only its descendants/,
+  );
+  await assert.rejects(
+    manager.scope("/root/coordinator").spawn({
+      path: "/root/sibling",
+      type: "tasker",
+      task: "no sibling escape",
+      wait: false,
+    }),
+    /may address only its descendants/,
+  );
+
+  await manager.scope("/root").spawn({
+    path: "/independent",
+    type: "reviewer",
+    task: "root keeps normal delegation",
+    wait: false,
+  });
+  assert.deepEqual(manager.allowedTypes("/independent", configured), []);
+  await assert.rejects(
+    manager.scope("/independent").spawn({
+      path: "child",
+      type: "tasker",
+      task: "reviewers cannot spawn",
+      wait: false,
+    }),
+    /reviewer is not allowed to spawn child type tasker/,
+  );
+
+  manager.setLimits({ ...DEFAULT_MANAGER_SETTINGS, maxLevels: 2 });
+  await assert.rejects(
+    manager.scope("/root/coordinator/relative-tasker").spawn({
+      path: "too-deep-review",
+      type: "reviewer",
+      task: "depth remains the first failure",
+      wait: false,
+    }),
+    /depth limit/,
+  );
+});
+
+test("agent_types invocation filters text and structured results by the frozen caller policy", async (t) => {
+  const definitions = new Map<string, AgentType>([
+    ["coordinator", { ...workerType, name: "coordinator", allowedAgents: ["tasker"] }],
+    ["tasker", { ...workerType, name: "tasker", allowedAgents: [] }],
+    ["reviewer", { ...workerType, name: "reviewer" }],
+    ["wildcard", { ...workerType, name: "wildcard", allowedAgents: ["*"] }],
+  ]);
+  let manager!: ThreadManager;
+  const toolsFor = (path: string) =>
+    agentTools(
+      () => manager,
+      path,
+      () => manager.allowedTypes(path, [...definitions.values()]),
+      (type) => ({ model: `test/${type.name}`, thinkingLevel: "low" }),
+    );
+  const { manager: instance, drivers } = fixture({
+    maxLevels: 4,
+    getType: (name) => structuredClone(definitions.get(name)!),
+    toolsFor,
+  });
+  manager = instance;
+  t.after(() => manager.shutdown());
+
+  const spawn = async (caller: string, path: string, type: string) => {
+    await manager.spawn(caller, { path, type, task: `Run ${type}`, wait: false });
+    await tick();
+  };
+  await spawn("/root", "/root/coordinator", "coordinator");
+  await spawn("/root/coordinator", "/root/coordinator/tasker", "tasker");
+  await spawn("/root", "/root/wildcard", "wildcard");
+  await spawn("/root", "/independent", "coordinator");
+
+  const invoke = async (path: string) => {
+    const tool = (path === "/root" ? toolsFor(path) : drivers.get(path)!.options.tools).find(
+      (entry) => entry.name === "agent_types",
+    )!;
+    return tool.execute(`types-${path}`, {}, undefined, undefined, {} as never);
+  };
+  const names = (value: unknown) => (value as { name: string }[]).map((entry) => entry.name);
+
+  const root = await invoke("/root");
+  assert.deepEqual(names(root.details), [...definitions.keys()]);
+  assert.deepEqual(names(root.structuredContent), [...definitions.keys()]);
+  assert.match((root.content[0] as { text: string }).text, /coordinator[\s\S]*reviewer/);
+
+  definitions.get("coordinator")!.allowedAgents = ["reviewer"];
+  for (const path of ["/root/coordinator", "/independent"]) {
+    const output = await invoke(path);
+    assert.deepEqual(names(output.details), ["tasker"], path);
+    assert.deepEqual(names(output.structuredContent), ["tasker"], path);
+    const text = (output.content[0] as { text: string }).text;
+    assert.match(text, /tasker/);
+    assert.doesNotMatch(text, /reviewer|wildcard|coordinator/);
+  }
+  assert.deepEqual(names((await invoke("/root/wildcard")).details), [...definitions.keys()]);
+  const none = await invoke("/root/coordinator/tasker");
+  assert.deepEqual(none.details, []);
+  assert.deepEqual(none.structuredContent, []);
+  assert.equal((none.content[0] as { text: string }).text, "No agent types available.");
+
+  manager.setLimits({ ...DEFAULT_MANAGER_SETTINGS, maxLevels: 2 });
+  const depthBlocked = await invoke("/root/coordinator");
+  assert.deepEqual(depthBlocked.details, []);
+  assert.deepEqual(depthBlocked.structuredContent, []);
+  assert.equal((depthBlocked.content[0] as { text: string }).text, "No agent types available.");
+  assert.deepEqual(names((await invoke("/root")).details), [...definitions.keys()]);
+
+  manager.setLimits({ ...DEFAULT_MANAGER_SETTINGS, maxLevels: 1 });
+  assert.deepEqual((await invoke("/root")).details, []);
+});
+
+test("depth guard rejects the first over-limit fork and fresh root", async () => {
+  for (const rootPath of ["/root/task", "/task"]) {
+    const atRootLimit = fixture({ maxLevels: 1 });
+    await assert.rejects(
+      atRootLimit.manager.spawn("/root", {
+        path: rootPath,
+        type: "worker",
+        task: "work",
+        wait: false,
+      }),
+      /Agent depth limit reached/,
+    );
+    await atRootLimit.manager.shutdown();
+
+    const withOneChildLevel = fixture({ maxLevels: 2 });
+    try {
+      await withOneChildLevel.manager.spawn("/root", {
+        path: rootPath,
+        type: "worker",
+        task: "work",
+        wait: false,
+      });
+      await tick();
+      assert.equal(withOneChildLevel.drivers.get(rootPath)!.options.canSpawnChildren, false);
+      await assert.rejects(
+        withOneChildLevel.manager.spawn(rootPath, {
+          path: `${rootPath}/child`,
+          type: "worker",
+          task: "work",
+          wait: false,
+        }),
+        /Agent depth limit reached/,
+      );
+    } finally {
+      await withOneChildLevel.manager.shutdown();
+    }
+  }
+});
 
 /** A driver whose prompt records the message and blocks until `release()`. */
 function gated(overrides: Partial<AgentDriver> = {}) {
@@ -74,6 +461,7 @@ function fixture(extra: Partial<ManagerOptions> = {}) {
       driver: AgentDriver;
       finish: () => void;
       steering: string[];
+      followUps: string[];
       messages: AgentMessage[];
       runs: string[];
       disposed: boolean;
@@ -93,6 +481,7 @@ function fixture(extra: Partial<ManagerOptions> = {}) {
         driver: {} as AgentDriver,
         finish: () => finish(),
         steering: [] as string[],
+        followUps: [] as string[],
         messages: structuredClone(options.inherited),
         runs: [] as string[],
         disposed: false,
@@ -109,6 +498,9 @@ function fixture(extra: Partial<ManagerOptions> = {}) {
         steer: async (message) => {
           assert.ok(data.runs.length, "initial task must be prompted before steering");
           data.steering.push(message);
+        },
+        followUp: async (message) => {
+          data.followUps.push(message);
         },
         snapshot: () => data.messages,
         output: () => `answer: ${data.runs.at(-1)}`,
@@ -274,10 +666,64 @@ test("nested child reopens its parent first; a failed parent open is retried lat
   await manager.shutdown();
 });
 
+test("lazy compact fork freezes policy before restored parent opens", async () => {
+  let openParent!: (driver: AgentDriver) => void;
+  const parent = gated({
+    sessionFile: "/tmp/saved-parent.jsonl",
+    snapshot: () => [user("raw parent secret")],
+    history: () => ({
+      version: 1,
+      observations: [{ path: "/root/parent", run: 1, at: 1, text: "Editing" }],
+      omitted: 0,
+    }),
+  });
+  const child = gated();
+  let childOptions: DriverOptions | undefined;
+  const { manager } = fixture({
+    forkHistorySummaries: true,
+    createDriver: async (options) => {
+      if (options.path === "/root/parent")
+        return new Promise<AgentDriver>((resolve) => {
+          openParent = resolve;
+        });
+      childOptions = options;
+      return child.driver;
+    },
+  });
+  manager.restore([saved("/root/parent", { sessionFile: "/tmp/saved-parent.jsonl" })]);
+  await manager.spawn("/root", {
+    path: "/root/parent/child",
+    type: "worker",
+    task: "work",
+    wait: false,
+  });
+  await tick();
+  assert.equal(
+    manager.saved().find((entry) => entry.view.path.endsWith("/child"))?.compactHistory,
+    true,
+  );
+  manager.setLimits({ ...DEFAULT_MANAGER_SETTINGS, forkHistorySummaries: false });
+  openParent(parent.driver);
+  await tick();
+  await tick();
+  assert.ok(childOptions);
+  assert.match(JSON.stringify(childOptions.inherited), /Editing/);
+  assert.doesNotMatch(JSON.stringify(childOptions.inherited), /raw parent secret/);
+  assert.deepEqual(
+    childOptions.inheritedContextEntries?.map((entry) => entry.customType),
+    ["subagent-history-capsule"],
+  );
+  await manager.shutdown();
+});
+
 test("restored nested child opens parent first but keeps its saved inherited snapshot", async () => {
   const order: string[] = [];
   const childInherited: AgentMessage[][] = [];
   const savedChildSnapshot = [user("saved child snapshot")];
+  const savedEntries = [
+    { customType: "context-prune-frontier", data: { lastAttemptedToolCallId: "old" } },
+  ];
+  const childEntries: unknown[] = [];
   const child = gated();
   const { manager } = fixture({
     createDriver: async (options) => {
@@ -285,17 +731,23 @@ test("restored nested child opens parent first but keeps its saved inherited sna
       if (options.path === "/root/parent")
         return gated({ prompt: async () => {}, snapshot: () => [user("live parent")] }).driver;
       childInherited.push(structuredClone(options.inherited));
+      childEntries.push(structuredClone(options.inheritedContextEntries));
       return child.driver;
     },
   });
   manager.restore([
     saved("/root/parent", { sessionFile: "/tmp/saved-parent.jsonl" }),
-    saved("/root/parent/child", {}, { inherited: savedChildSnapshot }),
+    saved(
+      "/root/parent/child",
+      {},
+      { inherited: savedChildSnapshot, inheritedContextEntries: savedEntries },
+    ),
   ]);
   await manager.steer("/root", "parent/child", "resume child");
   await tick();
   assert.deepEqual(order, ["/root/parent", "/root/parent/child"]);
   assert.deepEqual(childInherited, [savedChildSnapshot]);
+  assert.deepEqual(childEntries, [savedEntries]);
   child.release();
   assert.equal((await manager.wait("/root", "parent/child")).state, "completed");
   await manager.shutdown();
@@ -378,66 +830,6 @@ test("duplicate concurrent spawn is rejected and concurrency/depth limits apply"
     /depth/,
   );
   await manager.shutdown();
-});
-
-test("spawn model choice narrows the retained definition and survives restore", async () => {
-  const getType = (name: string): AgentType => ({
-    ...workerType,
-    name,
-    models: ["p/default", "p/strong"],
-    thinkingLevel: "high",
-  });
-  const expected = { ...workerType, models: ["p/strong"], thinkingLevel: "xhigh" };
-  const first = fixture({ getType });
-  await first.manager.spawn("/root", {
-    path: "worker",
-    type: "worker",
-    task: "work",
-    wait: false,
-    model: "p/strong:xhigh",
-  });
-  await tick();
-  assert.deepEqual(first.drivers.get("/root/worker")!.options.type, expected);
-  const saved = first.manager.saved();
-  assert.deepEqual(saved[0]!.definition, expected);
-  await first.manager.shutdown();
-
-  const second = fixture({ getType });
-  second.manager.restore(saved);
-  await second.manager.steer("/root", "worker", "resume");
-  await tick();
-  assert.deepEqual(second.drivers.get("/root/worker")!.options.type, expected);
-  await second.manager.shutdown();
-});
-
-test("spawn refuses an unlisted model or Use Current without reserving a thread", async () => {
-  const getType = (name: string): AgentType => ({ ...workerType, name, models: ["p/default"] });
-  const listed = fixture({ getType });
-  await assert.rejects(
-    listed.manager.spawn("/root", {
-      path: "worker",
-      type: "worker",
-      task: "w",
-      wait: false,
-      model: "p/other",
-    }),
-    /allows models \[p\/default\]/,
-  );
-  const current = fixture({ getType, getModelSelection: () => "use-current" });
-  await assert.rejects(
-    current.manager.spawn("/root", {
-      path: "worker",
-      type: "worker",
-      task: "w",
-      wait: false,
-      model: "p/default",
-    }),
-    /Use Current/,
-  );
-  assert.deepEqual(listed.manager.list(), []);
-  assert.deepEqual(current.manager.list(), []);
-  await listed.manager.shutdown();
-  await current.manager.shutdown();
 });
 
 test("save/restore retains definition snapshot and reopens JSONL on resume", async () => {
@@ -777,10 +1169,6 @@ test("reap frees retained slots, disposes drivers, and removes durable records",
   await tick();
   drivers.get("/root/old")!.finish();
   await manager.wait("/root", "old");
-  await assert.rejects(
-    manager.spawn("/root", { path: "new", type: "worker", task: "new", wait: false }),
-    /Total thread limit/,
-  );
   assert.deepEqual(manager.reap(), ["/root/old"]);
   assert.equal(drivers.get("/root/old")!.disposed, true);
   assert.deepEqual(manager.saved(), []);
@@ -879,6 +1267,202 @@ test("confirmed reap revalidates resumed descendants and preserves their ancesto
   await manager.shutdown();
 });
 
+const paths = (manager: ThreadManager) => manager.list().map((thread) => thread.path);
+const spawnNew = (manager: ThreadManager, path = "new") =>
+  manager.spawn("/root", { path, type: "worker", task: path, wait: false });
+
+test("thread limit policy defaults to reaping the oldest completed agent", async () => {
+  const evictions: ThreadEviction[] = [];
+  const { manager } = fixture({ maxThreads: 1, onThreadsEvicted: (e) => evictions.push(e) });
+  manager.restore([saved("/root/done", { state: "completed" })]);
+  await spawnNew(manager);
+  assert.deepEqual(paths(manager), ["/root/new"]);
+  assert.deepEqual(evictions, [
+    { policy: "reap", retained: 1, maxThreads: 1, paths: ["/root/done"] },
+  ]);
+  await manager.shutdown();
+});
+
+test("reap policy without completed agents still fails at the limit", async () => {
+  for (const extra of [{}, { threadLimitPolicy: "reap" as const }]) {
+    const { manager } = fixture({ maxThreads: 1, ...extra });
+    manager.restore([saved("/root/paused", { state: "paused" })]);
+    await assert.rejects(spawnNew(manager), /^Error: Total thread limit reached$/);
+    assert.deepEqual(paths(manager), ["/root/paused"]);
+    await manager.shutdown();
+  }
+});
+
+test("reap policy frees one slot from the oldest completed agent", async () => {
+  const { manager } = fixture({ maxThreads: 3, threadLimitPolicy: "reap" });
+  manager.restore([
+    saved("/root/paused", { state: "paused", createdAt: 0 }),
+    saved("/root/newer", { state: "completed", createdAt: 2 }),
+    saved("/root/older", { state: "completed", createdAt: 1 }),
+  ]);
+  await spawnNew(manager);
+  assert.deepEqual(paths(manager), ["/root/paused", "/root/newer", "/root/new"]);
+  await assert.rejects(
+    manager.steer("/root", "/root/older", "Continue"),
+    /Unknown thread/,
+    "evicted agents cannot be resumed",
+  );
+  await manager.shutdown();
+});
+
+test("reap policy never evicts paused or stopped agents", async () => {
+  const { manager } = fixture({ maxThreads: 2, threadLimitPolicy: "reap" });
+  manager.restore([
+    saved("/root/paused", { state: "paused" }),
+    saved("/root/stopped", { state: "stopped" }),
+  ]);
+  await assert.rejects(spawnNew(manager), /Total thread limit reached/);
+  assert.deepEqual(paths(manager), ["/root/paused", "/root/stopped"]);
+  await manager.shutdown();
+});
+
+test("reap policy evicts only enough agents after maxThreads is lowered", async () => {
+  const { manager } = fixture({ maxThreads: 2, threadLimitPolicy: "reap" });
+  manager.restore([
+    saved("/root/a", { state: "completed", createdAt: 1 }),
+    saved("/root/b", { state: "completed", createdAt: 2 }),
+    saved("/root/c", { state: "completed", createdAt: 3 }),
+  ]);
+  await spawnNew(manager);
+  assert.deepEqual(paths(manager), ["/root/c", "/root/new"]);
+  await manager.shutdown();
+});
+
+test("rotate policy prefers completed agents, then the oldest paused or stopped agent", async () => {
+  const { manager } = fixture({ maxThreads: 3, threadLimitPolicy: "rotate" });
+  manager.restore([
+    saved("/root/paused", { state: "paused", createdAt: 1 }),
+    saved("/root/stopped", { state: "stopped", createdAt: 2 }),
+    saved("/root/done", { state: "completed", createdAt: 3 }),
+  ]);
+  await spawnNew(manager, "first");
+  assert.deepEqual(paths(manager), ["/root/paused", "/root/stopped", "/root/first"]);
+  await manager.scope("/root").stop("/root/first");
+  await spawnNew(manager, "second");
+  assert.deepEqual(paths(manager), ["/root/stopped", "/root/first", "/root/second"]);
+  await manager.shutdown();
+});
+
+test("rotate policy keeps ancestors of retained agents and of the new agent", async () => {
+  const { manager } = fixture({ maxLevels: 4, maxThreads: 2, threadLimitPolicy: "rotate" });
+  manager.restore([
+    saved("/root/tree", { state: "paused", createdAt: 0 }),
+    saved("/root/tree/leaf", { state: "paused", createdAt: 1 }),
+  ]);
+  await assert.rejects(
+    manager.spawn("/root", { path: "/root/tree/leaf/next", type: "worker", task: "next" }),
+    /Total thread limit reached/,
+  );
+  assert.deepEqual(paths(manager), ["/root/tree", "/root/tree/leaf"]);
+  await spawnNew(manager);
+  assert.deepEqual(paths(manager), ["/root/tree", "/root/new"]);
+  await manager.shutdown();
+});
+
+test("rotate policy never evicts running agents or settled children of active parents", async () => {
+  const { manager, drivers } = fixture({ maxThreads: 2, threadLimitPolicy: "rotate" });
+  await manager.spawn("/root", { path: "parent", type: "worker", task: "parent", wait: false });
+  await tick();
+  await manager.spawn("/root/parent", {
+    path: "child",
+    type: "worker",
+    task: "child",
+    wait: false,
+  });
+  await tick();
+  drivers.get("/root/parent/child")!.finish();
+  await manager.wait("/root", "/root/parent/child");
+  await assert.rejects(spawnNew(manager), /Total thread limit reached/);
+  assert.deepEqual(paths(manager), ["/root/parent", "/root/parent/child"]);
+  assert.equal(manager.get("/root/parent").state, "running");
+  assert.equal(drivers.get("/root/parent/child")!.disposed, false);
+  await manager.shutdown();
+});
+
+test("thread limit eviction waits until the spawn passes its other checks", async () => {
+  const { manager } = fixture({ maxThreads: 2, maxConcurrent: 1, threadLimitPolicy: "rotate" });
+  manager.restore([saved("/root/done", { state: "completed" })]);
+  await spawnNew(manager, "busy");
+  await assert.rejects(spawnNew(manager), /concurren/i);
+  assert.deepEqual(paths(manager), ["/root/done", "/root/busy"]);
+  await manager.shutdown();
+});
+
+test("thread limit policies report evicted paths once per spawn", async () => {
+  for (const [policy, restored, evicted] of [
+    [
+      "reap",
+      [
+        saved("/root/a", { state: "completed", createdAt: 1 }),
+        saved("/root/b", { state: "completed", createdAt: 2 }),
+        saved("/root/c", { state: "completed", createdAt: 3 }),
+      ],
+      ["/root/a", "/root/b"],
+    ],
+    ["rotate", [saved("/root/a", { state: "paused" })], ["/root/a"]],
+  ] as const) {
+    const evictions: ThreadEviction[] = [];
+    const maxThreads = restored.length === 1 ? 1 : 2;
+    const { manager } = fixture({
+      maxThreads,
+      threadLimitPolicy: policy,
+      onThreadsEvicted: (eviction) => evictions.push(eviction),
+    });
+    manager.restore([...restored]);
+    await spawnNew(manager);
+    assert.deepEqual(evictions, [
+      { policy, retained: restored.length, maxThreads, paths: [...evicted] },
+    ]);
+    await manager.shutdown();
+  }
+});
+
+test("no eviction report when a slot is free or nothing is evictable", async () => {
+  for (const extra of [
+    { maxThreads: 2 },
+    { maxThreads: 2, threadLimitPolicy: "rotate" as const },
+  ]) {
+    const evictions: ThreadEviction[] = [];
+    const { manager } = fixture({ ...extra, onThreadsEvicted: (e) => evictions.push(e) });
+    manager.restore([saved("/root/done", { state: "completed" })]);
+    await spawnNew(manager).catch(() => {});
+    assert.deepEqual(evictions, []);
+    await manager.shutdown();
+  }
+  const evictions: ThreadEviction[] = [];
+  const { manager } = fixture({
+    maxThreads: 1,
+    threadLimitPolicy: "rotate",
+    onThreadsEvicted: (e) => evictions.push(e),
+  });
+  manager.restore([saved("/root/tree", { state: "paused" })]);
+  await assert.rejects(
+    manager.spawn("/root", { path: "/root/tree/next", type: "worker", task: "next" }),
+    /Total thread limit reached/,
+  );
+  assert.deepEqual(evictions, [], "nothing evictable, nothing reported");
+  await manager.shutdown();
+});
+
+test("a throwing eviction notifier does not break the spawn", async () => {
+  const { manager } = fixture({
+    maxThreads: 1,
+    threadLimitPolicy: "reap",
+    onThreadsEvicted: () => {
+      throw new Error("notifier failed");
+    },
+  });
+  manager.restore([saved("/root/done", { state: "completed" })]);
+  assert.equal((await spawnNew(manager)).path, "/root/new");
+  assert.deepEqual(paths(manager), ["/root/new"]);
+  await manager.shutdown();
+});
+
 test("shutdown awaits asynchronous driver disposal", async () => {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
@@ -935,6 +1519,154 @@ test("child diagnostics are attributed to lexical parents and exposed in agent_s
     const nested = events.filter((e) => e.kind === "diagnostic").at(-1)!;
     assert.ok(nested.kind === "diagnostic");
     assert.equal(nested.recipient, "/root/worker");
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("wakeParent belongs only to the addressed active run and preserves its recipient", async () => {
+  const { manager, drivers, events } = fixture();
+  try {
+    await manager.spawn("/root", { path: "parent", type: "worker", task: "work", wait: false });
+    await tick();
+    await manager.spawn("/root/parent", {
+      path: "child",
+      type: "worker",
+      task: "work",
+      wait: false,
+    });
+    await tick();
+    manager.pause("/root/parent/child", "blocked", true);
+    drivers.get("/root/parent/child")!.finish();
+    await manager.wait("/root", "/root/parent/child");
+    const first = events.filter(
+      (event) => event.kind === "settled" && event.thread.path.endsWith("/child"),
+    );
+    assert.equal(first.length, 1);
+    assert.equal(first[0].kind === "settled" && first[0].wakeParent, true);
+    assert.equal(first[0].kind === "settled" && first[0].recipient, "/root/parent");
+    await manager.steer("/root/parent", "child", "resume");
+    await tick();
+    await manager.stop("/root", "parent", true);
+    const settled = events.filter((event) => event.kind === "settled");
+    const child = settled.filter((event) => event.thread.path.endsWith("/child"));
+    assert.equal(child.length, 2);
+    assert.equal(child[1].kind === "settled" && child[1].wakeParent, undefined);
+    assert.ok(
+      settled.some(
+        (event) =>
+          event.kind === "settled" && event.thread.path === "/root/parent" && event.wakeParent,
+      ),
+    );
+    const count = settled.length;
+    await manager.stop("/root", "parent", true);
+    assert.equal(events.filter((event) => event.kind === "settled").length, count);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("nested parent delivery uses follow-up only when requested and safely leaves busy work running", async () => {
+  const { manager, drivers } = fixture();
+  try {
+    await manager.spawn("/root", { path: "parent", type: "worker", task: "work", wait: false });
+    await tick();
+    const parent = drivers.get("/root/parent")!;
+    await manager.deliver("/root/parent", "ordinary child update");
+    assert.equal(parent.followUps.length, 0, "ordinary notifications never request a turn");
+    await manager.deliver("/root/parent", "child paused", true);
+    assert.equal(parent.runs.length, 1, "a busy parent is not raced or resumed as another run");
+    assert.equal(parent.followUps.length, 1, "the wake is queued as a safe follow-up");
+    assert.match(parent.followUps[0]!, /preceding subagent update/);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("nested wake revalidates parent run and stop intent after async update delivery", async () => {
+  for (const stale of ["paused", "stopped", "resumed"] as const) {
+    const { manager, drivers } = fixture();
+    try {
+      await manager.spawn("/root", { path: "parent", type: "worker", task: "work", wait: false });
+      await tick();
+      const parent = drivers.get("/root/parent")!;
+      let entered!: () => void;
+      let release!: () => void;
+      const updating = new Promise<void>((resolve) => (entered = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      parent.driver.sendUpdate = async () => {
+        entered();
+        await gate;
+      };
+      const delivery = manager.deliver("/root/parent", "child settled", true);
+      await updating;
+      if (stale === "paused") manager.pause("/root/parent", "Needs input");
+      if (stale === "stopped") await manager.stop("/root", "parent");
+      else parent.finish();
+      await manager.wait("/root", "parent");
+      if (stale === "resumed") {
+        await manager.steer("/root", "parent", "new run");
+        await tick();
+      }
+      release();
+      await delivery;
+      assert.equal(parent.followUps.length, 0, `${stale} parent must reject the stale child wake`);
+    } finally {
+      await manager.shutdown();
+    }
+  }
+});
+
+test("nested wake never resumes an already-settled parent", async () => {
+  for (const state of ["paused", "stopped", "completed"] as const) {
+    const { manager, drivers } = fixture();
+    try {
+      await manager.spawn("/root", { path: "parent", type: "worker", task: "work", wait: false });
+      await tick();
+      const parent = drivers.get("/root/parent")!;
+      if (state === "paused") manager.pause("/root/parent", "Need input");
+      else if (state === "stopped") {
+        const stopping = manager.stop("/root", "parent");
+        parent.finish();
+        await stopping;
+      } else parent.finish();
+      if (state === "paused") parent.finish();
+      if (state !== "stopped") await manager.wait("/root", "parent");
+      await manager.deliver("/root/parent", `child settled while parent was ${state}`, true);
+      await tick();
+      assert.equal(parent.runs.length, 1);
+    } finally {
+      await manager.shutdown();
+    }
+  }
+  const restored = fixture();
+  restored.manager.restore([saved("/root/parent", { state: "failed" })]);
+  await restored.manager.deliver("/root/parent", "child settled after failure", true);
+  assert.equal(restored.drivers.get("/root/parent")!.runs.length, 0);
+  await restored.manager.shutdown();
+});
+
+test("late stop completion cannot overwrite a resumed run", async () => {
+  const { manager, drivers } = fixture();
+  try {
+    await manager.spawn("/root", { path: "worker", type: "worker", task: "work", wait: false });
+    await tick();
+    const driver = drivers.get("/root/worker")!;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    driver.driver.abort = async () => {
+      driver.finish();
+      await gate;
+    };
+    const stopping = manager.stop("/root", "worker", true);
+    await manager.wait("/root", "worker");
+    await manager.steer("/root", "worker", "new run");
+    await tick();
+    release();
+    await stopping;
+    assert.equal(manager.get("worker").state, "running");
   } finally {
     await manager.shutdown();
   }

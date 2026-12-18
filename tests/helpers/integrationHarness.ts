@@ -21,12 +21,10 @@ import {
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import piSubagent from "../../src/index.ts";
-import type { SavedThread } from "../../src/types.ts";
-import { REGISTRY_V1, foldRegistry } from "../../src/orch/registry.ts";
+import { readRegistry } from "../../src/orch/registry.ts";
 import type { ManagerSettings } from "../../src/prefs/settings.ts";
 
-/** Seeds legacy v1 entries; reads go through foldRegistry and accept v1 and v2. */
-export const REGISTRY_ENTRY = REGISTRY_V1;
+export { REGISTRY_DELTA_ENTRY, REGISTRY_ENTRY } from "../../src/orch/registry.ts";
 
 export type LoggedRequest = {
   call: number;
@@ -38,6 +36,7 @@ export type LoggedRequest = {
   system: string;
   messagesText: string;
   toolNames: string[];
+  reasoning: string | undefined;
 };
 export type OfflineHarness = {
   directory: string;
@@ -50,14 +49,9 @@ export type OfflineHarness = {
 };
 
 export const registry = (manager: SessionManager, fromId?: string) => {
-  const state = foldRegistry(manager.getBranch(fromId));
-  assert.ok(state, "durable registry entry exists");
-  // Round-trip like a reopened file so assertions see only JSON-visible data.
-  return JSON.parse(JSON.stringify({ version: 2, ...state })) as {
-    version: number;
-    rootSessionId: string;
-    threads: SavedThread[];
-  };
+  const saved = readRegistry(manager.getBranch(fromId));
+  assert.ok(saved, "durable registry entry exists");
+  return saved;
 };
 
 export async function withOfflineHarness(
@@ -130,7 +124,7 @@ export async function withOfflineHarness(
           maxTokens: 1000,
         },
       ],
-      streamSimple(model, context) {
+      streamSimple(model, context, streamOptions) {
         const system = JSON.stringify(getCurrentSystemPrompt(context.messages));
         const pathKey =
           system.match(/Your thread path is (\/root(?:\/[A-Za-z0-9_-]+)*)\./)?.[1] ?? system;
@@ -145,6 +139,7 @@ export async function withOfflineHarness(
           system,
           messagesText: JSON.stringify(context.messages),
           toolNames: getCurrentTools(context.messages).map((tool) => tool.name),
+          reasoning: streamOptions?.reasoning,
         };
         byPath.set(pathKey, request.pathCall);
         requests.push(request);
@@ -231,7 +226,9 @@ export async function withOfflineHarness(
       const enabled = options.managerSettings?.subagentMode !== "off";
       assert.equal(session.getActiveToolNames().includes("agent_spawn"), enabled);
       assert.equal(
-        session.getAllTools().some((tool) => tool.name === "agent_steer" && tool.exposure !== "hidden"),
+        session
+          .getAllTools()
+          .some((tool) => tool.name === "agent_steer" && tool.exposure !== "hidden"),
         enabled,
       );
       return session;

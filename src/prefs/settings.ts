@@ -12,7 +12,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { THINKING_LEVELS, type ThinkingLevel } from "../types.ts";
 
 export const SUBAGENT_MODES = ["off", "opportunistic", "orchestration"] as const;
 export type SubagentMode = (typeof SUBAGENT_MODES)[number];
@@ -20,16 +21,26 @@ export type SubagentMode = (typeof SUBAGENT_MODES)[number];
 export const WIDGET_MODES = ["full", "minimal"] as const;
 export type WidgetMode = (typeof WIDGET_MODES)[number];
 
-export const COST_DISPLAY_MODES = ["pi-footer-event", "pi-footer-status", "pi-status"] as const;
+export const THREAD_LIMIT_POLICIES = ["reap", "rotate"] as const;
+export type ThreadLimitPolicy = (typeof THREAD_LIMIT_POLICIES)[number];
+
+const COST_DISPLAY_MODES = ["pi-footer-event", "pi-footer-status", "pi-status"] as const;
 export type CostDisplayMode = (typeof COST_DISPLAY_MODES)[number];
 
-export const COST_VALUES = ["subagents", "total"] as const;
+const COST_VALUES = ["subagents", "total"] as const;
 export type CostValue = (typeof COST_VALUES)[number];
 
 export const COST_ICONS = ["money", "coins", "wallet"] as const;
 export type CostIcon = (typeof COST_ICONS)[number];
 
-export const LOADER_STYLES = ["circle", "braille", "hourglass", "ascii", "ascii-star", "ascii-pulse"] as const;
+export const LOADER_STYLES = [
+  "circle",
+  "braille",
+  "hourglass",
+  "ascii",
+  "ascii-star",
+  "ascii-pulse",
+] as const;
 export type LoaderStyle = (typeof LOADER_STYLES)[number];
 
 export const TOOL_FILTERING_MODES = ["allowed", "all-except-blocked", "all"] as const;
@@ -42,8 +53,18 @@ export const MODEL_SELECTION_MODES = [
 ] as const;
 export type ModelSelectionMode = (typeof MODEL_SELECTION_MODES)[number];
 
-/** Legacy booleans mean all/none; arrays pin the selected canonical file paths. */
-export type SubagentExtensionSelection = boolean | string[];
+/**
+ * `"defaults"` uses the curated allowlist/blocklist; `{ allow, deny }` saves overrides on top of
+ * `"defaults"`; legacy booleans mean all/none; arrays pin the selected canonical file paths.
+ */
+/** Literal settings prefix, anchored to Pi's resolved agent directory. */
+export const AGENT_DIR_EXTENSION_PREFIX = "$PI_CODING_AGENT_DIR/";
+export interface SubagentExtensionOverrides {
+  allow?: string[];
+  deny?: string[];
+}
+export type SubagentExtensionSelection =
+  "defaults" | boolean | string[] | SubagentExtensionOverrides;
 
 export function settingsValueEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -58,16 +79,22 @@ export interface ManagerSettings {
   costIcon: CostIcon;
   nerdFontIcons: boolean;
   loaderStyle: LoaderStyle;
-  finalRecap: boolean;
   subagentExtensions: SubagentExtensionSelection;
   checklistIntegration: boolean;
+  /** [Lab] Keep qualifying model fallthrough replacements until Pi reloads. */
+  modelFailureFallthrough: boolean;
   /** [labs] One-line agent work summaries written by the housekeeping model. */
   housekeepingEnabled: boolean;
+  /** [labs] Replace inherited fork transcripts with sampled housekeeping observations. */
+  forkHistorySummaries: boolean;
   /** `provider/model-id` of the housekeeping model; empty means none selected. */
   housekeepingModel: string;
+  /** Reasoning effort requested from the housekeeping model. */
+  housekeepingThinkingLevel: ThinkingLevel;
   maxLevels: number;
   maxConcurrent: number;
   maxThreads: number;
+  threadLimitPolicy: ThreadLimitPolicy;
   modelSelection: ModelSelectionMode;
 }
 
@@ -75,29 +102,51 @@ export const DEFAULT_MANAGER_SETTINGS: ManagerSettings = {
   maxLevels: 3,
   maxConcurrent: 16,
   maxThreads: 64,
+  threadLimitPolicy: "reap",
   modelSelection: "pick-first-scoped",
   subagentMode: "opportunistic",
-  toolFiltering: "allowed",
+  toolFiltering: "all-except-blocked",
   widgetMode: "full",
   costDisplay: "pi-footer-status",
   costValue: "subagents",
   costIcon: "money",
   nerdFontIcons: false,
   loaderStyle: "circle",
-  finalRecap: false,
-  subagentExtensions: false,
+  subagentExtensions: "defaults",
   checklistIntegration: false,
+  modelFailureFallthrough: false,
   housekeepingEnabled: false,
+  forkHistorySummaries: false,
   housekeepingModel: "",
+  housekeepingThinkingLevel: "low",
 };
 
 /** Same `provider/model-id` shape as agent model preferences. */
 const HOUSEKEEPING_MODEL = /^[^\s/]+\/[^\s]+$/;
-export const isHousekeepingModel = (value: unknown): value is string =>
+const isHousekeepingModel = (value: unknown): value is string =>
   typeof value === "string" && (value === "" || HOUSEKEEPING_MODEL.test(value));
 
 const KEYS = [
-  "maxLevels", "maxConcurrent", "maxThreads", "modelSelection", "subagentMode", "toolFiltering", "widgetMode", "costDisplay", "costValue", "costIcon", "nerdFontIcons", "loaderStyle", "finalRecap", "subagentExtensions", "checklistIntegration", "housekeepingEnabled", "housekeepingModel",
+  "maxLevels",
+  "maxConcurrent",
+  "maxThreads",
+  "modelSelection",
+  "subagentMode",
+  "toolFiltering",
+  "widgetMode",
+  "costDisplay",
+  "costValue",
+  "costIcon",
+  "nerdFontIcons",
+  "loaderStyle",
+  "subagentExtensions",
+  "checklistIntegration",
+  "modelFailureFallthrough",
+  "housekeepingEnabled",
+  "forkHistorySummaries",
+  "housekeepingModel",
+  "housekeepingThinkingLevel",
+  "threadLimitPolicy",
 ] as const;
 const MAX_LEVELS = 32;
 
@@ -107,9 +156,7 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-function lstatIfPresent(
-  path: string,
-): ReturnType<typeof lstatSync> | undefined {
+function lstatIfPresent(path: string): ReturnType<typeof lstatSync> | undefined {
   try {
     return lstatSync(path);
   } catch (error) {
@@ -118,9 +165,7 @@ function lstatIfPresent(
   }
 }
 
-function assertNotSymlinkPath(
-  path: string,
-): ReturnType<typeof lstatSync> | undefined {
+function assertNotSymlinkPath(path: string): ReturnType<typeof lstatSync> | undefined {
   const stat = lstatIfPresent(path);
   if (stat?.isSymbolicLink()) throw new Error(`Unsafe symlink path: ${path}`);
   return stat;
@@ -134,13 +179,76 @@ function positiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+function isExtensionSelectionPath(entry: unknown): entry is string {
+  if (typeof entry !== "string" || !entry || entry.includes("\0")) return false;
+  if (entry.startsWith(AGENT_DIR_EXTENSION_PREFIX)) {
+    const suffix = entry.slice(AGENT_DIR_EXTENSION_PREFIX.length);
+    return (
+      !suffix.includes("\\") &&
+      suffix.split("/").every((part) => part && part !== "." && part !== "..")
+    );
+  }
+  if (entry === AGENT_DIR_EXTENSION_PREFIX.slice(0, -1)) return false;
+  if (isAbsolute(entry)) return resolve(entry) === entry;
+  return (
+    normalize(entry) === entry &&
+    entry !== "." &&
+    entry !== ".." &&
+    !entry.startsWith(`..${sep}`) &&
+    !entry.endsWith(sep)
+  );
+}
+
+function parseSubagentExtensionList(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every(isExtensionSelectionPath)) {
+    throw new Error(requirement("subagentExtensions"));
+  }
+  return [...new Set(value)].sort();
+}
+
+function parseSubagentExtensions(value: unknown): SubagentExtensionSelection {
+  if (value === "defaults" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return parseSubagentExtensionList(value);
+  if (typeof value !== "object" || value === null) {
+    throw new Error(requirement("subagentExtensions"));
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0 || keys.some((key) => key !== "allow" && key !== "deny")) {
+    throw new Error(requirement("subagentExtensions"));
+  }
+  const allow = Object.hasOwn(record, "allow") ? parseSubagentExtensionList(record.allow) : [];
+  const deny = Object.hasOwn(record, "deny") ? parseSubagentExtensionList(record.deny) : [];
+  const denySet = new Set(deny);
+  if (allow.some((entry) => denySet.has(entry))) {
+    throw new Error("subagentExtensions allow and deny cannot contain the same entry");
+  }
+  if (allow.length === 0 && deny.length === 0) return "defaults";
+  return {
+    ...(allow.length > 0 ? { allow } : {}),
+    ...(deny.length > 0 ? { deny } : {}),
+  };
+}
+
 function requirement(key: (typeof KEYS)[number]): string {
-  if (key === "subagentExtensions") return "subagentExtensions must be a boolean or an array of absolute file paths";
-  if (key === "nerdFontIcons" || key === "finalRecap" || key === "checklistIntegration" || key === "housekeepingEnabled") return `${key} must be a boolean`;
+  if (key === "subagentExtensions")
+    return 'subagentExtensions must be a boolean, "defaults", an array of absolute, project-relative, or $PI_CODING_AGENT_DIR paths, or an { allow, deny } override object';
+  if (
+    key === "nerdFontIcons" ||
+    key === "checklistIntegration" ||
+    key === "modelFailureFallthrough" ||
+    key === "housekeepingEnabled" ||
+    key === "forkHistorySummaries"
+  )
+    return `${key} must be a boolean`;
   if (key === "housekeepingModel") return "housekeepingModel must be empty or provider/model-id";
+  if (key === "housekeepingThinkingLevel")
+    return `housekeepingThinkingLevel must be one of: ${THINKING_LEVELS.join(", ")}`;
   if (key === "subagentMode") return "subagentMode must be off, opportunistic or orchestration";
   if (key === "widgetMode") return "widgetMode must be full or minimal";
-  if (key === "costDisplay") return "costDisplay must be pi-footer-event, pi-footer-status or pi-status";
+  if (key === "threadLimitPolicy") return "threadLimitPolicy must be reap or rotate";
+  if (key === "costDisplay")
+    return "costDisplay must be pi-footer-event, pi-footer-status or pi-status";
   if (key === "costValue") return "costValue must be subagents or total";
   if (key === "costIcon") return "costIcon must be money, coins or wallet";
   if (key === "loaderStyle") return `loaderStyle must be one of: ${LOADER_STYLES.join(", ")}`;
@@ -163,7 +271,7 @@ function parseSettings(content: string): Partial<ManagerSettings> {
   }
   const record = parsed as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (!isSupportedKey(key) && key !== "scopedModelFiltering")
+    if (!isSupportedKey(key) && key !== "scopedModelFiltering" && key !== "finalRecap")
       throw new Error(`Unknown settings key: ${key}`);
   }
   const layer: Partial<ManagerSettings> = {};
@@ -171,26 +279,36 @@ function parseSettings(content: string): Partial<ManagerSettings> {
     if (typeof record.scopedModelFiltering !== "boolean")
       throw new Error("scopedModelFiltering must be a boolean");
     if (!Object.hasOwn(record, "modelSelection"))
-      layer.modelSelection = record.scopedModelFiltering ? "pick-first-scoped" : "pick-first-available";
+      layer.modelSelection = record.scopedModelFiltering
+        ? "pick-first-scoped"
+        : "pick-first-available";
   }
   for (const key of KEYS) {
     if (!Object.hasOwn(record, key)) continue;
     const value = record[key];
-    if (key === "nerdFontIcons" || key === "finalRecap" || key === "checklistIntegration" || key === "housekeepingEnabled") {
+    if (
+      key === "nerdFontIcons" ||
+      key === "checklistIntegration" ||
+      key === "modelFailureFallthrough" ||
+      key === "housekeepingEnabled" ||
+      key === "forkHistorySummaries"
+    ) {
       if (typeof value !== "boolean") throw new Error(requirement(key));
       layer[key] = value;
       continue;
     }
     if (key === "subagentExtensions") {
-      if (typeof value !== "boolean" && !(Array.isArray(value) && value.every(
-        (entry) => typeof entry === "string" && entry.length > 0 && resolve(entry) === entry && !entry.includes("\0"),
-      ))) throw new Error(requirement(key));
-      layer.subagentExtensions = typeof value === "boolean" ? value : [...new Set(value as string[])].sort();
+      layer.subagentExtensions = parseSubagentExtensions(value);
       continue;
     }
     if (key === "housekeepingModel") {
       if (!isHousekeepingModel(value)) throw new Error(requirement(key));
       layer.housekeepingModel = value;
+      continue;
+    }
+    if (key === "housekeepingThinkingLevel") {
+      if (!THINKING_LEVELS.includes(value as ThinkingLevel)) throw new Error(requirement(key));
+      layer.housekeepingThinkingLevel = value as ThinkingLevel;
       continue;
     }
     if (key === "subagentMode") {
@@ -207,6 +325,12 @@ function parseSettings(content: string): Partial<ManagerSettings> {
     if (key === "widgetMode") {
       if (!WIDGET_MODES.includes(value as WidgetMode)) throw new Error(requirement(key));
       layer.widgetMode = value as WidgetMode;
+      continue;
+    }
+    if (key === "threadLimitPolicy") {
+      if (!THREAD_LIMIT_POLICIES.includes(value as ThreadLimitPolicy))
+        throw new Error(requirement(key));
+      layer.threadLimitPolicy = value as ThreadLimitPolicy;
       continue;
     }
     if (key === "costDisplay") {
@@ -266,24 +390,23 @@ function settingsFileExists(entry: SettingsLayer): boolean {
   }
   const stat = assertNotSymlinkPath(entry.filePath);
   if (!stat) return false;
-  if (!stat.isFile())
-    throw new Error(`Settings must be a regular file: ${entry.filePath}`);
+  if (!stat.isFile()) throw new Error(`Settings must be a regular file: ${entry.filePath}`);
   return true;
 }
 
-export type ManagerSaveScope = "user" | "project";
+type ManagerSaveScope = "user" | "project";
 
 function detail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export interface ManagerSettingsOptions {
+interface ManagerSettingsOptions {
   cwd: string;
   agentDir: string;
   includeProject: boolean;
 }
 
-export interface ManagerSettingsLayers {
+interface ManagerSettingsLayers {
   settings: ManagerSettings;
   diagnostics: string[];
   global: Partial<ManagerSettings>;
@@ -329,11 +452,7 @@ export function loadManagerSettings(options: ManagerSettingsOptions): {
 }
 
 function serializedSettings(settings: ManagerSettings): string {
-  if (
-    settings === null ||
-    typeof settings !== "object" ||
-    Array.isArray(settings)
-  ) {
+  if (settings === null || typeof settings !== "object" || Array.isArray(settings)) {
     throw new Error("Settings must be a JSON object");
   }
   for (const key of Object.keys(settings)) {
@@ -379,8 +498,7 @@ function ensureScopeDirectories(directories: string[]): void {
 
 function assertRegularFileOrAbsent(filePath: string): void {
   const stat = assertNotSymlinkPath(filePath);
-  if (stat && !stat.isFile())
-    throw new Error(`Settings must be a regular file: ${filePath}`);
+  if (stat && !stat.isFile()) throw new Error(`Settings must be a regular file: ${filePath}`);
 }
 
 function exclusiveCreateFlags(): number {
@@ -405,8 +523,7 @@ function writeAtomically(entry: SettingsLayer, content: string, overwrite = true
     for (const directory of entry.directories) assertExistingDirectory(directory);
     assertRegularFileOrAbsent(filePath);
     const tempStat = assertNotSymlinkPath(temporary);
-    if (!tempStat?.isFile())
-      throw new Error(`Settings must be a regular file: ${temporary}`);
+    if (!tempStat?.isFile()) throw new Error(`Settings must be a regular file: ${temporary}`);
     if (overwrite) renameSync(temporary, filePath);
     else {
       try {
@@ -452,24 +569,34 @@ export function saveManagerSettings(options: {
   return entry.filePath;
 }
 
-function assertExpectedLayers(current: ManagerSettingsLayers, expected: ManagerSettingsLayers): void {
+function assertExpectedLayers(
+  current: ManagerSettingsLayers,
+  expected: ManagerSettingsLayers,
+): void {
   if (
     current.scope !== expected.scope ||
-    KEYS.some((key) => !settingsValueEqual(current.global[key], expected.global[key]) ||
-      !settingsValueEqual(current.project[key], expected.project[key])) ||
+    KEYS.some(
+      (key) =>
+        !settingsValueEqual(current.global[key], expected.global[key]) ||
+        !settingsValueEqual(current.project[key], expected.project[key]),
+    ) ||
     current.diagnostics.length !== expected.diagnostics.length ||
     current.diagnostics.some((diagnostic, index) => diagnostic !== expected.diagnostics[index])
   ) {
-    throw new Error("Settings changed on disk. Reopen settings before saving or switching scope to avoid stale inherited values.");
+    throw new Error(
+      "Settings changed on disk. Reopen settings before saving or switching scope to avoid stale inherited values.",
+    );
   }
 }
 
 /** Persist only values that change the selected scope's inherited settings. */
-export function saveManagerOverrides(options: ManagerSettingsOptions & {
-  scope: ManagerSaveScope;
-  settings: ManagerSettings;
-  expectedLayers?: ManagerSettingsLayers;
-}): string {
+export function saveManagerOverrides(
+  options: ManagerSettingsOptions & {
+    scope: ManagerSaveScope;
+    settings: ManagerSettings;
+    expectedLayers?: ManagerSettingsLayers;
+  },
+): string {
   if (options.scope !== "user" && options.scope !== "project")
     throw new Error("Invalid settings scope");
   if (options.scope === "project" && !options.includeProject)
@@ -480,29 +607,40 @@ export function saveManagerOverrides(options: ManagerSettingsOptions & {
   if (options.expectedLayers) assertExpectedLayers(current, options.expectedLayers);
   if (options.scope === "project") {
     const globalPath = layer(options.agentDir, ["subagent-manager"]).filePath;
-    const globalDiagnostics = current.diagnostics.filter((diagnostic) => diagnostic.startsWith(`${globalPath}:`));
+    const globalDiagnostics = current.diagnostics.filter((diagnostic) =>
+      diagnostic.startsWith(`${globalPath}:`),
+    );
     if (globalDiagnostics.length > 0)
-      throw new Error(`Cannot save project overrides while global settings are invalid. Fix global settings and reopen settings. ${globalDiagnostics.join("; ")}`);
+      throw new Error(
+        `Cannot save project overrides while global settings are invalid. Fix global settings and reopen settings. ${globalDiagnostics.join("; ")}`,
+      );
   }
-  const inherited = options.scope === "user"
-    ? DEFAULT_MANAGER_SETTINGS
-    : { ...DEFAULT_MANAGER_SETTINGS, ...current.global };
+  const inherited =
+    options.scope === "user"
+      ? DEFAULT_MANAGER_SETTINGS
+      : { ...DEFAULT_MANAGER_SETTINGS, ...current.global };
   const overrides = Object.fromEntries(
-    KEYS.filter((key) => !settingsValueEqual(parsed[key], inherited[key])).map((key) => [key, parsed[key]]),
+    KEYS.filter((key) => !settingsValueEqual(parsed[key], inherited[key])).map((key) => [
+      key,
+      parsed[key],
+    ]),
   );
-  const entry = options.scope === "user"
-    ? layer(options.agentDir, ["subagent-manager"])
-    : layer(options.cwd, [".pi", "agent", "subagent-manager"]);
+  const entry =
+    options.scope === "user"
+      ? layer(options.agentDir, ["subagent-manager"])
+      : layer(options.cwd, [".pi", "agent", "subagent-manager"]);
   ensureScopeDirectories(entry.directories);
   writeAtomically(entry, `${JSON.stringify(overrides, null, 2)}\n`);
   return entry.filePath;
 }
 
 /** Confirmed scope transition: create an empty project layer or remove only its file. */
-export function setManagerProjectSettings(options: ManagerSettingsOptions & {
-  enabled: boolean;
-  expectedLayers?: ManagerSettingsLayers;
-}): string {
+export function setManagerProjectSettings(
+  options: ManagerSettingsOptions & {
+    enabled: boolean;
+    expectedLayers?: ManagerSettingsLayers;
+  },
+): string {
   if (!options.includeProject) throw new Error("Project settings are not enabled/trusted");
   if (typeof options.enabled !== "boolean") throw new Error("Invalid project settings state");
   if (options.expectedLayers)
@@ -522,7 +660,10 @@ export function setManagerProjectSettings(options: ManagerSettingsOptions & {
 }
 
 /** Resolved settings.json path for a scope; the file may not exist. */
-export function managerSettingsPath(options: ManagerSettingsOptions, scope: ManagerSaveScope): string {
+export function managerSettingsPath(
+  options: ManagerSettingsOptions,
+  scope: ManagerSaveScope,
+): string {
   if (scope === "project") {
     if (!options.includeProject) throw new Error("Project settings are not enabled/trusted");
     return layer(options.cwd, [".pi", "agent", "subagent-manager"]).filePath;
@@ -531,16 +672,19 @@ export function managerSettingsPath(options: ManagerSettingsOptions, scope: Mana
 }
 
 /** Restore a scope's defaults by deleting its settings file (nothing is written). A missing file is not an error. */
-export function deleteManagerSettings(options: ManagerSettingsOptions & { scope: ManagerSaveScope }): {
+export function deleteManagerSettings(
+  options: ManagerSettingsOptions & { scope: ManagerSaveScope },
+): {
   filePath: string;
   deleted: boolean;
 } {
   if (options.scope !== "user" && options.scope !== "project")
     throw new Error("Invalid settings scope");
   const filePath = managerSettingsPath(options, options.scope);
-  const entry = options.scope === "project"
-    ? layer(options.cwd, [".pi", "agent", "subagent-manager"])
-    : layer(options.agentDir, ["subagent-manager"]);
+  const entry =
+    options.scope === "project"
+      ? layer(options.cwd, [".pi", "agent", "subagent-manager"])
+      : layer(options.agentDir, ["subagent-manager"]);
   // Malformed JSON is removable; symlinks and non-files are refused by settingsFileExists.
   if (!settingsFileExists(entry)) return { filePath, deleted: false };
   unlinkSync(entry.filePath);

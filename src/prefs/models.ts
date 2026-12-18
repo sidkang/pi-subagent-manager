@@ -1,5 +1,3 @@
-import { THINKING_LEVELS, type ThinkingLevel } from "../types.ts";
-
 const MODEL_IDENTITY = /^[^\s/]+\/[^\s]+$/;
 
 function validateModelPreference(value: unknown, label: string): string {
@@ -14,15 +12,12 @@ export function getModelPreferences(type: {
 }): string[] | undefined {
   const hasModels = type.models !== undefined;
   const hasModel = type.model !== undefined;
-  if (hasModels && hasModel)
-    throw new Error("Specify either models or model, not both");
+  if (hasModels && hasModel) throw new Error("Specify either models or model, not both");
   if (hasModels) {
     if (!Array.isArray(type.models))
       throw new Error("models must be an array of provider/model-id strings");
     if (type.models.length === 0)
-      throw new Error(
-        "models must not be empty; omit models to inherit the parent/default model",
-      );
+      throw new Error("models must not be empty; omit models to inherit the parent/default model");
     const models = type.models.map((value, index) =>
       validateModelPreference(value, `models[${index}]`),
     );
@@ -32,31 +27,6 @@ export function getModelPreferences(type: {
   }
   if (hasModel) return [validateModelPreference(type.model, "model")];
   return undefined;
-}
-
-/**
- * Narrows one spawn's definition copy to a model from the type's own list. The choice uses pi's
- * `provider/model-id[:thinking]` form: an exact list entry wins, otherwise a trailing thinking level
- * is split off, so ids such as `cursor/x@1m:fast` keep their colon.
- */
-export function chooseModel<
-  T extends { name: string; models?: unknown; model?: unknown; thinkingLevel?: ThinkingLevel },
->(type: T, choice: string): T {
-  const preferences = getModelPreferences(type);
-  if (preferences === undefined)
-    throw new Error(
-      `Agent type ${JSON.stringify(type.name)} has no models list, so it runs on its parent's model; omit model.`,
-    );
-  const colon = choice.lastIndexOf(":");
-  const suffix = choice.slice(colon + 1) as ThinkingLevel;
-  const split = !preferences.includes(choice) && colon !== -1 && THINKING_LEVELS.includes(suffix);
-  const model = split ? choice.slice(0, colon) : choice;
-  if (!preferences.includes(model))
-    throw new Error(
-      `Agent type ${JSON.stringify(type.name)} allows models [${preferences.join(", ")}], not ${JSON.stringify(model)}.`,
-    );
-  const { model: _legacy, ...rest } = type;
-  return { ...rest, models: [model], ...(split ? { thinkingLevel: suffix } : {}) } as T;
 }
 
 export function modelIdentity(model: { provider: string; id: string }): string {
@@ -82,23 +52,36 @@ export function selectPreferredModel(
   type: { name: string; models?: unknown; model?: unknown },
   eligibleModels: readonly { model: { provider: string; id: string } }[],
   scopedModelFiltering = true,
+  preferenceFloor?: string,
+  includeFloor = true,
 ): string | undefined {
   const preferences = getModelPreferences(type);
   if (preferences === undefined) return undefined;
+  const floorIndex = preferenceFloor === undefined ? 0 : preferences.indexOf(preferenceFloor);
+  if (floorIndex < 0) {
+    throw new ModelPreferenceError(
+      `Agent type ${JSON.stringify(type.name)} has persisted model failover floor ${JSON.stringify(preferenceFloor)}, but that model is no longer in the current models list ${JSON.stringify(preferences)}. Restore the previous models configuration or start a new session.`,
+      scopedModelFiltering,
+    );
+  }
+  const startIndex = floorIndex + (includeFloor ? 0 : 1);
+  const candidates = preferences.slice(startIndex);
   const available = eligibleModels.map(({ model }) => modelIdentity(model));
-  for (const preference of preferences) {
+  for (const preference of candidates) {
     if (available.includes(preference)) return preference;
   }
-  const preferenceList = `[${preferences.join(", ")}]`;
+  const preferenceList = `[${candidates.join(", ")}]`;
   const availableList = available.length === 0 ? "(none)" : `[${available.join(", ")}]`;
+  const floorSuffix =
+    preferenceFloor === undefined ? "" : ` at or after failover floor ${preferenceFloor}`;
   if (!scopedModelFiltering) {
     throw new ModelPreferenceError(
-      `Agent type ${JSON.stringify(type.name)} prefers models ${preferenceList}, but none are available. Available models: ${availableList}. Update this agent type's models list.`,
+      `Agent type ${JSON.stringify(type.name)} prefers models ${preferenceList}${floorSuffix}, but none are available. Available models: ${availableList}. Update this agent type's models list or provider credentials.`,
       false,
     );
   }
   throw new ModelPreferenceError(
-    `Agent type ${JSON.stringify(type.name)} prefers scoped models ${preferenceList}, but none are available in /scoped-models. Available scoped models: ${availableList}. Update /scoped-models or this agent type's models list.`,
+    `Agent type ${JSON.stringify(type.name)} prefers scoped models ${preferenceList}${floorSuffix}, but none are available in /scoped-models. Available scoped models: ${availableList}. Update /scoped-models or this agent type's models list.`,
     true,
   );
 }

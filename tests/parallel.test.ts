@@ -14,7 +14,12 @@ function fixture(t: TestContext, options: Partial<ManagerOptions> = {}) {
   const running = new Map<string, () => void>();
   const manager = new ThreadManager({
     rootSnapshot: () => [],
-    getType: (name) => ({ name, description: "Test coordinator", systemPrompt: "Coordinate" }),
+    getType: (name) => ({
+      name,
+      description: "Test coordinator",
+      systemPrompt: "Coordinate",
+      allowedAgents: ["*"],
+    }),
     toolsFor: () => [],
     createDriver: async ({ path }) => ({
       prompt: async () => {
@@ -119,7 +124,7 @@ test("real SDK same-turn foreground spawns overlap at L2 and L3", { timeout: 150
       {
         agentFiles: {
           coordinator:
-            "---\nname: coordinator\ndescription: Offline coordinator\ntools:\n  allow: [agent_spawn, agent_wait]\n---\nCoordinate independent tasks.\n",
+            "---\nname: coordinator\ndescription: Offline coordinator\nallowedAgents: ['*']\ntools:\n  allow: [agent_spawn, agent_wait]\n---\nCoordinate independent tasks.\n",
         },
         async onRequest(request) {
           if (request.pathCall !== 1) return answer("coordinated");

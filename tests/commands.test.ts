@@ -15,7 +15,6 @@ import { createEventBus, type EventBus } from "@earendil-works/pi-coding-agent";
 import piSubagent from "../src/index.ts";
 import { DEFAULT_MANAGER_SETTINGS, loadManagerSettings } from "../src/prefs/settings.ts";
 import { subagentPrompt } from "../src/orch/prompt.ts";
-import { REGISTRY_V2, foldRegistry } from "../src/orch/registry.ts";
 import {
   IMPORT_REQUEST_PREFIX,
   importWasOffered,
@@ -35,6 +34,7 @@ async function withCommands(
     tools: Map<string, any>;
     widgets: unknown[];
     events: EventBus;
+    entryRenderers: Map<string, Function>;
   }) => Promise<void>,
   options: { initialMode?: "off" | "orchestration" } = {},
 ) {
@@ -73,8 +73,10 @@ async function withCommands(
   let command: any;
   const tools = new Map<string, any>();
   const events = createEventBus();
+  const entryRenderers = new Map<string, Function>();
   const pi = {
     getCommands: () => [],
+    registerEntryRenderer: (type: string, renderer: Function) => entryRenderers.set(type, renderer),
     events,
     registerTool(tool: any) {
       tools.set(tool.name, tool);
@@ -106,7 +108,19 @@ async function withCommands(
   try {
     piSubagent(pi);
     await hooks.get("session_start")!({}, ctx);
-    await body({ command, ctx, hooks, renders, replies, cwd, notifications, tools, widgets, events });
+    await body({
+      command,
+      ctx,
+      hooks,
+      renders,
+      replies,
+      cwd,
+      notifications,
+      tools,
+      widgets,
+      events,
+      entryRenderers,
+    });
   } finally {
     await hooks.get("session_shutdown")?.({}, ctx);
     if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -306,6 +320,32 @@ test("subcommand completions are fuzzy and unknown subcommands report usage", as
   });
 });
 
+test("thread limit eviction shows one info notice in the UI", async () => {
+  await withCommands(async ({ command, ctx, hooks, cwd, notifications }) => {
+    writeFileSync(
+      join(cwd, "subagent-manager", "settings.json"),
+      JSON.stringify({ maxThreads: 1, threadLimitPolicy: "reap" }),
+    );
+    seedThreads(ctx, ["/root/done"]);
+    await hooks.get("session_tree")!({}, ctx);
+    const levels: string[] = [];
+    const notify = ctx.ui.notify;
+    ctx.ui.notify = (text, level) => {
+      levels.push(level ?? "info");
+      notify(text, level);
+    };
+    const before = notifications.length;
+    await command.handler("fork:coder do it", ctx);
+    assert.equal(
+      notifications[before],
+      "Thread limit reached (1/1): reaping oldest completed agent /root/done",
+    );
+    assert.equal(levels[0], "info");
+    assert.match(notifications[before + 1]!, /Started coder/);
+    assert.equal(notifications.filter((text) => text.startsWith("Thread limit reached")).length, 1);
+  });
+});
+
 test("fork:/fresh: complete every agent type", async () => {
   await withCommands(async ({ command }) => {
     const values = (prefix: string) =>
@@ -455,92 +495,6 @@ test("agents reap persists removals, refreshes the widget, and completes by name
   });
 });
 
-const registryEntries = (ctx: ExtensionCommandContext) =>
-  ctx.sessionManager
-    .getEntries()
-    .filter(
-      (entry) => entry.type === "custom" && entry.customType.startsWith("pi-subagent:registry:"),
-    )
-    .map((entry) => entry as { customType: string; data: any });
-
-test("reap appends a v2 remove patch that folds to the reaped registry", async () => {
-  await withCommands(async ({ command, ctx, hooks, replies }) => {
-    seedThreads(ctx, ["/root/old", "/root/keep"]);
-    await hooks.get("session_tree")!({}, ctx);
-    replies.push("confirm");
-    await command.handler("reap", ctx);
-    const last = registryEntries(ctx).at(-1)!;
-    assert.equal(last.customType, REGISTRY_V2);
-    assert.equal(last.data.op, "patch");
-    assert.ok(last.data.ops.every((op: { kind: string }) => op.kind === "remove"));
-    assert.deepEqual(foldRegistry(ctx.sessionManager.getBranch())!.threads, []);
-  });
-});
-
-test("an uninterpretable registry fails closed: no write, no silent empty base", async () => {
-  await withCommands(async ({ ctx, hooks, notifications }) => {
-    (ctx.sessionManager as SessionManager).appendCustomEntry(REGISTRY_V2, {
-      version: 2,
-      rootSessionId: ctx.sessionManager.getSessionId(),
-      op: "patch",
-      ops: [],
-    });
-    const before = registryEntries(ctx).length;
-    await hooks.get("session_tree")!({}, ctx);
-    assert.match(notifications.join("\n"), /unreadable|Could not restore/);
-    await hooks.get("session_shutdown")!({}, ctx);
-    assert.equal(registryEntries(ctx).length, before);
-  });
-});
-
-test("a failed registry append stops registry writes and never becomes the baseline", async () => {
-  await withCommands(async ({ command, ctx, hooks, replies, notifications }) => {
-    seedThreads(ctx, ["/root/old", "/root/keep"]);
-    await hooks.get("session_tree")!({}, ctx);
-    const sessions = ctx.sessionManager as SessionManager;
-    const original = sessions.appendCustomEntry.bind(sessions);
-    let attempts = 0;
-    sessions.appendCustomEntry = ((type: string, data?: unknown) => {
-      if (type === REGISTRY_V2) {
-        attempts++;
-        throw new Error("ENOSPC: no space left on device");
-      }
-      return original(type, data);
-    }) as typeof sessions.appendCustomEntry;
-    const before = registryEntries(ctx).length;
-    replies.push("confirm");
-    await command.handler("reap", ctx);
-    assert.equal(attempts, 1);
-    assert.match(
-      notifications.join("\n"),
-      /could not be written[\s\S]*ENOSPC[\s\S]*stop this session/,
-    );
-    // Later events, explicit persists and shutdown neither retry nor write.
-    await hooks.get("agent_end")?.({}, ctx);
-    await hooks.get("session_shutdown")!({}, ctx);
-    assert.equal(attempts, 1);
-    sessions.appendCustomEntry = original;
-    assert.equal(registryEntries(ctx).length, before);
-  });
-});
-
-test("a registry copied from another root session is replaced by an explicit empty base", async () => {
-  await withCommands(async ({ ctx, hooks }) => {
-    seedThreads(ctx, ["/root/old"]);
-    (ctx.sessionManager as SessionManager).appendCustomEntry("pi-subagent:registry:v1", {
-      version: 1,
-      rootSessionId: "another-root",
-      threads: [],
-    });
-    await hooks.get("session_tree")!({}, ctx);
-    const last = registryEntries(ctx).at(-1)!;
-    assert.equal(last.customType, REGISTRY_V2);
-    assert.equal(last.data.op, "base");
-    assert.equal(last.data.rootSessionId, ctx.sessionManager.getSessionId());
-    assert.deepEqual(last.data.threads, []);
-  });
-});
-
 test("agents reap cancel and dismiss preserve completed sessions", async () => {
   await withCommands(async ({ command, ctx, hooks, replies, renders, notifications }) => {
     seedThreads(ctx, ["/root/old"]);
@@ -580,17 +534,62 @@ test("agents reap refuses to bypass confirmation outside the TUI", async () => {
   });
 });
 
-
 test("parent public capability probe reports version/protocol only while manager enabled and alive", async () => {
   for (const initialMode of ["off", "orchestration"] as const) {
-    await withCommands(async ({ events, hooks, ctx }) => {
-      let reply: any;
-      const probe = () => events.emit("pi-subagent-manager:capabilities:probe", { respond(value: unknown) { reply = value; } });
-      probe();
-      if (initialMode === "off") assert.equal(reply, undefined);
-      else { assert.equal(reply.protocol, 1); assert.match(reply.version, /^\d+\.\d+\.\d+$/); }
-      await hooks.get("session_shutdown")!({}, ctx);
-      reply = undefined; probe(); assert.equal(reply, undefined);
-    }, { initialMode });
+    await withCommands(
+      async ({ events, hooks, ctx }) => {
+        let reply: any;
+        const probe = () =>
+          events.emit("pi-subagent-manager:capabilities:probe", {
+            respond(value: unknown) {
+              reply = value;
+            },
+          });
+        probe();
+        if (initialMode === "off") assert.equal(reply, undefined);
+        else {
+          assert.equal(reply.protocol, 1);
+          assert.match(reply.version, /^\d+\.\d+\.\d+$/);
+        }
+        await hooks.get("session_shutdown")!({}, ctx);
+        reply = undefined;
+        probe();
+        assert.equal(reply, undefined);
+      },
+      { initialMode },
+    );
   }
+});
+
+test("startup agent entry survives notifications and hides stale sessions", async () => {
+  await withCommands(async ({ hooks, ctx, cwd, notifications, entryRenderers }) => {
+    const settings = join(cwd, "subagent-manager", "settings.json");
+    const entries = () =>
+      ctx.sessionManager
+        .getEntries()
+        .filter(
+          (entry) =>
+            entry.type === "custom" && entry.customType === "pi-subagent:startup-agents:v1",
+        );
+    const render = entryRenderers.get("pi-subagent:startup-agents:v1")!;
+    mkdirSync(join(cwd, "subagent-manager"), { recursive: true });
+    for (const mode of ["opportunistic", "orchestration", "off"]) {
+      writeFileSync(settings, JSON.stringify({ subagentMode: mode }));
+      const count = entries().length;
+      await hooks.get("session_start")!({ reason: "startup" }, ctx);
+      assert.equal(entries().length, count + (mode === "off" ? 0 : 1), mode);
+      if (mode !== "off") {
+        const current = entries().at(-1)!;
+        ctx.ui.notify("another startup status", "info");
+        assert.match(
+          render(current, {}, ctx.ui.theme).render(120).join("\n"),
+          /\[Agents\].*\n.*\bcoder\b/,
+        );
+        assert.ok(notifications.includes("another startup status"));
+      }
+      await hooks.get("session_start")!({ reason: "resume" }, ctx);
+      assert.equal(entries().length, count + (mode === "off" ? 0 : 1));
+      for (const entry of entries()) assert.equal(render(entry, {}, ctx.ui.theme), undefined);
+    }
+  });
 });
