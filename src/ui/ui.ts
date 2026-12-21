@@ -356,6 +356,12 @@ export function renderAgentTree(
 ): string[] {
   const columns = Math.max(0, width);
   const rows = buildStatusTree(threads, new Set());
+  // Drop one indent only within the hidden root's branch, not independent trees.
+  let underRoot = false;
+  for (const row of rows) {
+    if (!row.prefix) underRoot = row.path === WIDGET_ROOT;
+    else if (underRoot) row.prefix = row.prefix.slice(2);
+  }
   const agents = rows.filter((row) => row.thread && row.path !== WIDGET_ROOT);
   if (!agents.length) return [];
   const live = agents.filter(

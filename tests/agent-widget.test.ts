@@ -133,8 +133,8 @@ test("agent tree heading, hierarchy, declared parents, and root exclusion", () =
   assert.ok(indexOf(nested, "Parent") < indexOf(nested, "Child"));
   assert.ok(indexOf(nested, "Child") < indexOf(nested, "Grand"));
   assert.ok(indexOf(nested, "Grand") < indexOf(nested, "Sibling"));
-  assert.match(lineOf(nested, "Child"), /^│ └ /);
-  assert.match(lineOf(nested, "Grand"), /^│   └ /);
+  assert.match(lineOf(nested, "Child"), /^└ /);
+  assert.match(lineOf(nested, "Grand"), /^  └ /);
   assert.equal(nested.length, 6);
 
   const declared = renderAgentTree(
@@ -167,7 +167,8 @@ test("agent tree heading, hierarchy, declared parents, and root exclusion", () =
 
   const indie = renderAgentTree(
     [
-      thread("/k", { parent: null, state: "paused", task: "Indie" }),
+      thread("/root/a", { parent: "/root", state: "running", task: "Inherited" }),
+      thread("/k", { parent: null, state: "running", task: "Indie" }),
       thread("/k/child", {
         parent: "/k",
         state: "failed",
@@ -179,6 +180,7 @@ test("agent tree heading, hierarchy, declared parents, and root exclusion", () =
     theme,
   );
   assert.ok(indexOf(indie, "Indie") < indexOf(indie, "Nested"));
+  assert.doesNotMatch(lineOf(indie, "Inherited"), /^[├└] /);
   assert.match(lineOf(indie, "Nested"), /^└ /);
   assert.doesNotMatch(lineOf(indie, "Indie"), /^[├└] /);
 
