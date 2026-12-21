@@ -245,6 +245,8 @@ interface AgentWidgetRenderOptions {
 
 function agentWidgetStatus(
   running: number,
+  paused: number,
+  failed: number,
   omitted: number,
   width: number,
   theme: Pick<Theme, "fg">,
@@ -255,12 +257,13 @@ function agentWidgetStatus(
     showBrowserHint && running > 0 ? AGENT_BROWSER_HINT : "",
     showBrowserHint ? "→ collapse" : "",
   ].filter(Boolean);
-  return truncateToWidth(
-    theme.fg("accent", `${running} running`) +
-      (details.length ? theme.fg("muted", ` · ${details.join(" · ")}`) : ""),
-    width,
-    "",
-  );
+  const counts = [
+    running && theme.fg("accent", `${running} running`),
+    paused && theme.fg("warning", `${paused} paused`),
+    failed && theme.fg("error", `${failed} failed`),
+  ].filter(Boolean);
+  if (details.length) counts.push(theme.fg("muted", details.join(" · ")));
+  return truncateToWidth(counts.join(theme.fg("muted", " · ")), width, "");
 }
 
 function statePriority(state: ThreadView["state"] | undefined): number {
@@ -269,29 +272,22 @@ function statePriority(state: ThreadView["state"] | undefined): number {
   return 2;
 }
 
-function agentStateColor(state: ThreadView["state"]): "error" | "warning" | "accent" {
-  return state === "failed" ? "error" : state === "paused" ? "warning" : "accent";
-}
+const widgetIcons = { starting: "◌", completed: "✓", paused: "Ⅱ", failed: "✗", stopped: "■" };
 
-function agentLine(
-  row: StatusRow,
-  width: number,
+function agentCells(
+  thread: ThreadView,
   theme: AgentBadgeTheme,
   nerdFontIcons: boolean,
   animate: boolean,
   loaderStyle: LoaderStyle,
-): string {
-  const thread = row.thread!;
-  const badge = agentTypeBadge(
-    thread.type,
-    thread.color,
-    theme,
-    thread.icon,
-    nerdFontIcons,
-    agentProgressIcon(thread, nerdFontIcons, Date.now(), animate, loaderStyle),
-  );
-  const left = `${row.prefix}${badge} ${agentPath(thread.path, thread.color, theme)} ${theme.fg(agentStateColor(thread.state), `[${sanitizeText(thread.state)}]`)} ${sanitizeText(threadActivity(thread, thread.task))}`;
-  return fitLine(left, theme.fg("muted", threadMetrics(thread)), width);
+) {
+  const icon =
+    thread.state === "running"
+      ? agentProgressIcon(thread, nerdFontIcons, Date.now(), animate, loaderStyle)
+      : widgetIcons[thread.state];
+  const label = icon + " " + agentTypeLabel(thread.type, thread.icon, nerdFontIcons);
+  const path = agentPath(thread.path, thread.state === "failed" ? "error" : thread.color, theme);
+  return { label, path, labelWidth: visibleWidth(label), pathWidth: visibleWidth(path) };
 }
 
 function placeholderLine(row: StatusRow, width: number, theme: AgentBadgeTheme): string {
@@ -368,23 +364,37 @@ export function renderAgentTree(
     (row) => row.thread!.state === "starting" || row.thread!.state === "running",
   ).length;
   const paused = agents.filter((row) => row.thread!.state === "paused").length;
-  const heading = fitLine(
-    theme.fg("accent", "Agents"),
-    theme.fg("muted", `${live} live · ${paused} paused`),
-    columns,
-  );
+  const failed = agents.filter((row) => row.thread!.state === "failed").length;
+  const heading = truncateToWidth(theme.fg("accent", "Agents"), columns, "");
   // Reserve the last line for status and browser entry, even with no omissions.
   const visible = takeWidgetRows(rows, MAX_WIDGET_LINES - 2);
   const omitted = agents.length - visible.filter((row) => row.thread).length;
+  const cells = visible.map(({ thread }) =>
+    thread ? agentCells(thread, theme, nerdFontIcons, animate, loaderStyle) : undefined,
+  );
+  const labelWidth = Math.max(0, ...cells.map((cell) => cell?.labelWidth ?? 0));
+  const pathWidth = Math.max(0, ...cells.map((cell) => cell?.pathWidth ?? 0));
   const lines = [heading];
-  for (const row of visible) {
+  for (const [index, row] of visible.entries()) {
     if (!row.thread) {
       lines.push(placeholderLine(row, columns, theme));
       continue;
     }
-    lines.push(agentLine(row, columns, theme, nerdFontIcons, animate, loaderStyle));
+    const thread = row.thread;
+    const cell = cells[index]!;
+    const badge = contrastPill(
+      cell.label + " ".repeat(labelWidth - cell.labelWidth),
+      thread.color,
+      theme,
+    );
+    const gap = " ".repeat(pathWidth - cell.pathWidth + 1);
+    const task = sanitizeText(threadActivity(thread, thread.task));
+    const activity =
+      thread.state === "completed" || thread.state === "stopped" ? theme.fg("muted", task) : task;
+    const left = `${row.prefix}${badge} ${cell.path}${gap}${activity}`;
+    lines.push(fitLine(left, theme.fg("muted", threadMetrics(thread)), columns));
   }
-  lines.push(agentWidgetStatus(live, omitted, columns, theme, showBrowserHint));
+  lines.push(agentWidgetStatus(live, paused, failed, omitted, columns, theme, showBrowserHint));
   return lines;
 }
 

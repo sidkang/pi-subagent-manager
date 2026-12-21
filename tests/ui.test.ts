@@ -303,7 +303,7 @@ test("widget resolves the theme at render time", (t) => {
     second.includes(`second<bg:${bg("accent")}> | fallback </bg> second<fg:accent>/fallback</fg>`),
   );
   assert.ok(
-    second.includes(`second<bg:${bg("success")}> | worker </bg> second<fg:success>/worker</fg>`),
+    second.includes(`second<bg:${bg("success")}> | worker   </bg> second<fg:success>/worker</fg>`),
   );
   widget.dispose();
 });

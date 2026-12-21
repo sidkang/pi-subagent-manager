@@ -128,7 +128,7 @@ test("agent tree heading, hierarchy, declared parents, and root exclusion", () =
   );
   const text = plain(nested);
   assert.match(text[0]!, /Agents/);
-  assert.match(text[0]!, /1 live · 2 paused$/);
+  assert.match(text.at(-1)!, /1 running · 2 paused/);
   assert.ok(!text.some((line) => line.includes("MAIN_SENTINEL")));
   assert.ok(indexOf(nested, "Parent") < indexOf(nested, "Child"));
   assert.ok(indexOf(nested, "Child") < indexOf(nested, "Grand"));
@@ -272,7 +272,7 @@ test("shows task and elapsed tokens in one row per agent without status text", (
       theme,
     );
     const text = plain(lines);
-    assert.match(text[0]!, /1 live · 1 paused$/);
+    assert.match(text.at(-1)!, /1 running · 1 paused/);
     const job = lineOf(lines, "/root/job");
     assert.match(job, /Investigate/);
     assert.equal(job.includes("Reading"), false);
@@ -304,7 +304,7 @@ test("omits lifecycle and activity lines for every state without changing retain
   const lines = plain(renderAgentTree(threads, 120, theme));
   assert.equal(lines.length, threads.length + 2);
   for (const agent of threads) {
-    assert.match(lineOf(lines, agent.path), new RegExp(`\\[${agent.state}\\]`));
+    assert.doesNotMatch(lineOf(lines, agent.path), new RegExp(`\\[${agent.state}\\]`));
     assert.ok(!lines.some((line) => line.includes(agent.status)), agent.status);
   }
   assert.deepEqual(threads, snapshot);
@@ -355,7 +355,7 @@ test("ends below agent rows with running count and browser entry", () => {
       lines.at(-1),
       state === "running"
         ? "1 running · Press ← to open subagent browser · → collapse"
-        : "0 running · → collapse",
+        : "→ collapse",
     );
     assert.match(lines.at(-2)!, /\/root\/job/);
     assert.doesNotMatch(lines.join("\n"), /Working/);
@@ -409,7 +409,7 @@ test("bounds the widget to twelve lines and counts every omitted real agent", ()
   );
   const eleven = renderAgentTree(many, 80, theme);
   assert.equal(eleven.length, 12);
-  assert.equal(plain(eleven).at(-1), "0 running · +1 more agents · → collapse");
+  assert.equal(plain(eleven).at(-1), "+1 more agents · → collapse");
   assert.equal(
     plain(eleven).some((line) => line.includes("Job 10")),
     false,
@@ -433,7 +433,7 @@ test("bounds the widget to twelve lines and counts every omitted real agent", ()
   ];
   const packed = renderAgentTree(nested, 90, theme);
   assert.equal(packed.length, 12);
-  assert.match(plain(packed)[0]!, /12 live · 0 paused$/);
+  assert.match(plain(packed)[0]!, /^Agents$/);
   assert.equal(
     plain(packed).at(-1),
     "12 running · +2 more agents · Press ← to open subagent browser · → collapse",
@@ -462,7 +462,7 @@ test("live branches cannot be hidden by settled descendants", () => {
     theme,
   );
   assert.equal(lines.length, 12);
-  assert.match(plain(lines)[0]!, /2 live · 0 paused$/);
+  assert.match(plain(lines)[0]!, /^Agents$/);
   assert.ok(indexOf(lines, "Active parent") < indexOf(lines, "Settled child 0"));
   assert.ok(indexOf(lines, "Other active branch") >= 0);
   assert.equal(
@@ -490,19 +490,36 @@ test("browser strip counts unique real starting/running agents and clips safely"
       lines.every((line) => visibleWidth(line) <= width),
       String(width),
     );
-    if (width >= 80) {
+    if (width >= 120) {
       const footer = lines.at(-1)!;
       assert.equal(
         stripTerminalSequences(footer),
-        "2 running · Press ← to open subagent browser · → collapse",
+        "2 running · 1 paused · 1 failed · Press ← to open subagent browser · → collapse",
       );
       assert.ok(footer.includes(theme.fg("accent", "2 running")));
       assert.ok(
-        footer.includes(theme.fg("muted", " · Press ← to open subagent browser · → collapse")),
+        footer.includes(theme.fg("muted", "Press ← to open subagent browser · → collapse")),
       );
     }
   }
   assert.deepEqual(threads, before);
+});
+
+test("widget aligns mixed roles and paths with at least one space between columns", () => {
+  const lines = renderAgentTree(
+    [
+      thread("/root/long-task", { type: "coder" }),
+      thread("/short", { type: "reviewer", state: "completed" }),
+    ],
+    120,
+    theme,
+  );
+  const running = lineOf(lines, "/root/long-task");
+  const done = lineOf(lines, "/short");
+  assert.match(done, /✓ reviewer +\/short/);
+  assert.match(running, /coder +\/root\/long-task Investigate/);
+  assert.equal(running.indexOf("/root"), done.indexOf("/short"));
+  assert.equal(running.indexOf("Investigate"), done.indexOf("Investigate"));
 });
 
 test("cycle rendering stays finite and keeps both agents with their parent row", () => {
@@ -542,7 +559,7 @@ test("updateWidget pins the tree above the editor, clears when empty, and uses s
     }
   )({ requestRender() {} });
   assert.match(plain(widget.render(80)).join("\n"), /Agents[\s\S]*Done/);
-  assert.equal(plain(widget.render(80)).at(-1), "0 running · → collapse");
+  assert.equal(plain(widget.render(80)).at(-1), "→ collapse");
   widget.dispose();
 
   updateWidget(ctx, []);
@@ -800,10 +817,7 @@ test("full widget status strip resolves the current theme at render time", () =>
   const second = component.render(80);
   assert.deepEqual(plain(second), plain(first));
   assert.notEqual(second.at(-1), first.at(-1));
-  assert.equal(
-    second.at(-1),
-    current.fg("accent", "0 running") + current.fg("muted", " · → collapse"),
-  );
+  assert.equal(second.at(-1), current.fg("muted", "→ collapse"));
   component.dispose();
 });
 

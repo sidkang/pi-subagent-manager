@@ -24,7 +24,7 @@ export type WidgetMode = (typeof WIDGET_MODES)[number];
 export const THREAD_LIMIT_POLICIES = ["reap", "rotate"] as const;
 export type ThreadLimitPolicy = (typeof THREAD_LIMIT_POLICIES)[number];
 
-const COST_DISPLAY_MODES = ["pi-footer-event", "pi-footer-status", "pi-status"] as const;
+const COST_DISPLAY_MODES = ["off", "pi-footer-event", "pi-footer-status", "pi-status"] as const;
 export type CostDisplayMode = (typeof COST_DISPLAY_MODES)[number];
 
 const COST_VALUES = ["subagents", "total"] as const;
@@ -107,7 +107,7 @@ export const DEFAULT_MANAGER_SETTINGS: ManagerSettings = {
   subagentMode: "opportunistic",
   toolFiltering: "all-except-blocked",
   widgetMode: "full",
-  costDisplay: "pi-footer-status",
+  costDisplay: "off",
   costValue: "subagents",
   costIcon: "money",
   nerdFontIcons: false,
@@ -248,7 +248,7 @@ function requirement(key: (typeof KEYS)[number]): string {
   if (key === "widgetMode") return "widgetMode must be full or minimal";
   if (key === "threadLimitPolicy") return "threadLimitPolicy must be reap or rotate";
   if (key === "costDisplay")
-    return "costDisplay must be pi-footer-event, pi-footer-status or pi-status";
+    return "costDisplay must be off, pi-footer-event, pi-footer-status or pi-status";
   if (key === "costValue") return "costValue must be subagents or total";
   if (key === "costIcon") return "costIcon must be money, coins or wallet";
   if (key === "loaderStyle") return `loaderStyle must be one of: ${LOADER_STYLES.join(", ")}`;

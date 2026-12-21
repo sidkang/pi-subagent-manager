@@ -62,7 +62,7 @@ export class CostFooterController {
     private readonly pi: Pick<ExtensionAPI, "getCommands" | "events">,
     private readonly subagentCost: () => number,
     private readonly nerdFontIcons: () => boolean,
-    private readonly displayMode: () => CostDisplayMode = () => "pi-footer-status",
+    private readonly displayMode: () => CostDisplayMode = () => "off",
     private readonly costValue: () => CostValue = () => "subagents",
     private readonly costIcon: () => CostIcon = () => "money",
   ) {}
@@ -74,14 +74,15 @@ export class CostFooterController {
 
   refresh(ctx: ExtensionContext): void {
     const mode = this.displayMode();
-    const value = this.formatCost(
-      this.costValue() === "total" ? footerUsage(ctx.sessionManager.getEntries()).cost : 0,
-    );
     if (this.publishedMode !== undefined && this.publishedMode !== mode) {
       this.clear();
       this.reset(ctx);
     }
+    if (mode === "off") return;
     this.publishedMode = mode;
+    const value = this.formatCost(
+      this.costValue() === "total" ? footerUsage(ctx.sessionManager.getEntries()).cost : 0,
+    );
     if (mode !== "pi-footer-event") {
       if (ctx.hasUI) {
         this.statusContext = ctx;

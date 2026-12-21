@@ -1194,8 +1194,8 @@ test("settings do not expose a Final Recap toggle", async (t) => {
   );
 });
 
-test("Footer display opens a submenu and saves all three locations with integration IDs", async (t) => {
-  for (const mode of ["pi-footer-event", "pi-footer-status", "pi-status"] as const) {
+test("Footer display opens a submenu and saves all locations with integration IDs", async (t) => {
+  for (const mode of ["off", "pi-footer-event", "pi-footer-status", "pi-status"] as const) {
     const result = await run(t, ["costDisplay", "location", mode, "back", "save"]);
     assert.equal(
       result.menus[0]!.rows.find((row) => row.id === "costDisplay")!.label,
@@ -1209,11 +1209,11 @@ test("Footer display opens a submenu and saves all three locations with integrat
     const locations = result.menus[2]!.rows;
     assert.deepEqual(
       locations.map((row) => row.id),
-      ["pi-status", "pi-footer-status", "pi-footer-event"],
+      ["off", "pi-status", "pi-footer-status", "pi-footer-event"],
     );
-    assert.equal(locations[1]!.value, "subagent_cost");
     assert.equal(locations[2]!.value, "subagent_cost");
-    assert.match(locations[2]!.help!, /pi-footer:update-widget/);
+    assert.equal(locations[3]!.value, "subagent_cost");
+    assert.match(locations[3]!.help!, /pi-footer:update-widget/);
     assert.equal(result.loaded.settings.costDisplay, mode);
     assert.equal(result.applied, 1);
   }

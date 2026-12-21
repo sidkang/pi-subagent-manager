@@ -79,7 +79,7 @@ const settings = (
   subagentMode,
   toolFiltering,
   widgetMode,
-  costDisplay: "pi-footer-status",
+  costDisplay: "off",
   costValue: "subagents",
   costIcon: "money",
   nerdFontIcons,
@@ -122,7 +122,7 @@ test("missing files return a fresh copy of defaults without diagnostics", (t) =>
       subagentMode: "opportunistic",
       toolFiltering: "all-except-blocked",
       widgetMode: "full",
-      costDisplay: "pi-footer-status",
+      costDisplay: "off",
       costValue: "subagents",
       costIcon: "money",
       nerdFontIcons: false,
@@ -385,7 +385,7 @@ test("save writes canonical 0600 files, creates owned directories, and reloads w
 
   const reordered = {
     widgetMode: "full",
-    costDisplay: "pi-footer-status",
+    costDisplay: "off",
     costValue: "subagents",
     costIcon: "money",
     nerdFontIcons: false,
@@ -664,10 +664,10 @@ test("legacy finalRecap settings are ignored without invalidating other settings
   }
 });
 
-test("cost display defaults to a discoverable status key and validates all modes", (t) => {
+test("cost display defaults to off and validates all modes", (t) => {
   const f = fixture(t);
-  assert.equal(load(f).settings.costDisplay, "pi-footer-status");
-  for (const costDisplay of ["pi-footer-event", "pi-footer-status", "pi-status"] as const) {
+  assert.equal(load(f).settings.costDisplay, "off");
+  for (const costDisplay of ["off", "pi-footer-event", "pi-footer-status", "pi-status"] as const) {
     save(f, "user", { ...DEFAULTS, costDisplay });
     assert.equal(load(f, false).settings.costDisplay, costDisplay);
     save(f, "project", { ...DEFAULTS, costDisplay });

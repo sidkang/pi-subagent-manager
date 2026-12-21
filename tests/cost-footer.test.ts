@@ -237,7 +237,7 @@ test("status-key mode registers zero cost for discovery and Pi status mode is la
   let cost = 0;
   const manager = SessionManager.inMemory();
   manager.appendMessage(message);
-  let mode: "pi-footer-status" | "pi-status" = "pi-footer-status";
+  let mode: "off" | "pi-footer-status" | "pi-status" = "pi-footer-status";
   const ctx = {
     hasUI: true,
     mode: "tui",
@@ -277,7 +277,9 @@ test("status-key mode registers zero cost for discovery and Pi status mode is la
   cost = 0;
   footer.refresh(ctx);
   assert.equal(statuses.get(COST_WIDGET_ID), "Subagents: 💵 $0.0000");
-  footer.clear();
+  mode = "off";
+  footer.refresh(ctx);
+  footer.refresh(ctx);
   assert.equal(statuses.has(COST_WIDGET_ID), false);
 });
 

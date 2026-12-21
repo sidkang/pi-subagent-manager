@@ -216,7 +216,12 @@ test("all surfaces show chosen loaders, safe fallbacks and selected states with 
             : AGENT_LOADERS[effectiveLoaderStyle(loaderStyle, nerdFontIcons)].states[state];
         const label = `${expected} ${nerdFontIcons ? `${icon} ` : ""}worker`;
         const opts = { nerdFontIcons, loaderStyle };
-        assert.ok(plain(renderAgentTree([agent], 140, theme, opts)).includes(label));
+        const widgetLabel =
+          state === "running"
+            ? label
+            : { starting: "◌", completed: "✓", paused: "Ⅱ", failed: "✗", stopped: "■" }[state] +
+              label.slice(expected.length);
+        assert.ok(plain(renderAgentTree([agent], 140, theme, opts)).includes(widgetLabel));
         if (!nerdFontIcons) {
           assert.doesNotMatch(plain(renderAgentTree([agent], 140, theme, opts)), /\p{Co}/u);
         }
@@ -291,7 +296,7 @@ test("all surfaces show chosen loaders, safe fallbacks and selected states with 
           },
         } as unknown as ExtensionContext;
         updateWidget(ctx, [agent], "full", nerdFontIcons, false, loaderStyle);
-        assert.ok(plain(widget).includes(label), `RPC: ${loaderStyle} ${state}`);
+        assert.ok(plain(widget).includes(widgetLabel), `RPC: ${loaderStyle} ${state}`);
         const first = plain(widget);
         t.mock.timers.tick(AGENT_PROGRESS_INTERVAL);
         updateWidget(ctx, [agent], "full", nerdFontIcons, false, loaderStyle);

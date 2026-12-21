@@ -280,7 +280,7 @@ test(
 );
 
 test(
-  "default status key publishes before startup completes and Pi status includes root spend",
+  "configured status key publishes before startup completes and Pi status includes root spend",
   { timeout: 30000 },
   async () => {
     const statuses = new Map<string, string>();
@@ -288,6 +288,7 @@ test(
     await withOfflineHarness(
       {
         agentFiles: { worker },
+        managerSettings: { costDisplay: "pi-footer-status" },
         extensionFactories: [footerObserver(updates)],
         onRequest(request) {
           if (request.path)

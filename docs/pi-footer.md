@@ -8,7 +8,9 @@ want the main-session cost shown separately.
 The shared status key / event Widget ID is exactly **`subagent_cost`**. It is not
 `pi-subagent-manager`, an extension file path, or an npm package ID.
 
-## Extension Status (recommended; default)
+Cost display is off by default.
+
+## Extension Status (recommended)
 
 1. Open `/agents settings` → **Footer display** → **Location**, choose
    **pi-footer status widget**, return to settings, and save with **Ctrl+S**.

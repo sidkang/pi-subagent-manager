@@ -158,6 +158,7 @@ const WIDGET_MODE_HELP =
   "Full: detailed agent status rows above the input box.\nMinimal: one-line status counts and cumulative input/output tokens for active (starting/running) agents.\nSave and apply to update the widget immediately.";
 
 const COST_DISPLAY_OPTIONS = [
+  { id: "off", label: "Off", help: "Hide cost without disabling usage tracking." },
   {
     id: "pi-status",
     label: "Replace Pi status",
